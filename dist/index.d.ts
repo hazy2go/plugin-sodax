@@ -140,6 +140,8 @@ interface SodaxResult {
     text: string;
     data: Record<string, unknown>;
     values?: Record<string, string>;
+    /** False when the action did not complete, e.g. a trade that was sent but not relayed. Defaults to true. */
+    success?: boolean;
 }
 interface TradeParams {
     sourceChainKey: string;
@@ -160,6 +162,7 @@ declare function quote(client: SodaxClient, params: TradeParams): Promise<SodaxR
 declare function trade(client: SodaxClient, wallet: SodaxWallet, params: TradeParams & {
     destinationAddress?: string;
     slippageBps: number;
+    sonicRpcUrl?: string;
 }): Promise<SodaxResult>;
 /** Reports the status of a trade from its source-network transaction hash. */
 declare function tradeStatus(client: SodaxClient, txHash: string, sourceChainKey: string): Promise<SodaxResult>;

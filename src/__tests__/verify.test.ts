@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { SODAX_TRADE_CONTRACTS, assertTradeTx, encodeSodaxRecipient, getTradeContract } from '../verify';
 import { SODAX_SOURCE_CHAINS } from '../constants';
 import { parseRetryAfter } from '../client';
-import { ASSET_MANAGER, BASE_USDC, WALLET, tradeCalldata } from './helpers';
+import { ARB_USDC, ASSET_MANAGER, BASE_USDC, HUB_WALLET, WALLET, tradeCalldata } from './helpers';
 
 describe('encodeSodaxRecipient', () => {
   it('encodes recipients exactly like the SODAX API calldata', () => {
@@ -46,6 +46,9 @@ describe('encodeSodaxRecipient', () => {
     expect(() => encodeSodaxRecipient('stacks', 'SP3031RGK734636C8KGW2Y76TEQBTVX59Q472EQH1')).toThrow(/checksum/);
     expect(() => encodeSodaxRecipient('solana', 'abc')).toThrow(/Solana/);
     expect(() => encodeSodaxRecipient('tron', 'T1')).toThrow(/cannot be verified/);
+    expect(() => encodeSodaxRecipient('near', 'Alice.near')).toThrow(/NEAR/);
+    expect(() => encodeSodaxRecipient('injective-1', 'inj1short')).toThrow(/Injective/);
+    expect(() => encodeSodaxRecipient('bitcoin', 'bc1qBAD')).toThrow(/Bitcoin/);
   });
 });
 
@@ -54,6 +57,7 @@ describe('assertTradeTx', () => {
     srcChainKey: '0x2105.base',
     dstChainKey: '0xa4b1.arbitrum',
     inputToken: BASE_USDC,
+    outputToken: ARB_USDC,
     inputAmount: '10000000',
     minOutputAmount: '9893621',
     deadline: '1764500000',
@@ -69,6 +73,8 @@ describe('assertTradeTx', () => {
     deadline: 1_764_500_000n,
     srcAddress: WALLET,
     dstAddress: WALLET,
+    outputToken: ARB_USDC,
+    hubWallet: HUB_WALLET,
   };
 
   it('accepts the SODAX calldata shape and returns the allowlisted contract', () => {
@@ -84,6 +90,7 @@ describe('assertTradeTx', () => {
 describe('parseRetryAfter', () => {
   it('reads seconds or an HTTP date', () => {
     expect(parseRetryAfter('3')).toBe(3000);
+    expect(parseRetryAfter('1.5')).toBe(1500);
     expect(parseRetryAfter(new Date(Date.now() - 1000).toUTCString())).toBe(0);
     expect(parseRetryAfter('soon')).toBeUndefined();
     expect(parseRetryAfter(null)).toBeUndefined();

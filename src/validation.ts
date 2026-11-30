@@ -137,17 +137,18 @@ export interface ExtractedTrade {
 /**
  * Checks that the values the model extracted for a trade were written in the latest message of
  * the user asking to trade, so a value from another participant's message is not used:
- * - the amount, as a whole number (not part of a longer number or an address)
+ * - the amount, as a whole number (not part of a longer number, range, address or word such as `10x`)
  * - the recipient address, exactly (EVM addresses case-insensitively)
  * - the input and output tokens, as whole words
- * - the source and destination networks, when given, by name or chain key
+ * - the source and destination networks, when given, by name, alias or chain key, not counting a
+ *   word that is also one of the trade's token symbols (e.g. `SOL` names the token, not Solana)
  */
 export function assertInMessage(text: string, extracted: ExtractedTrade): void {
   const { amount, destinationAddress: recipient } = extracted;
   const plain = text.replace(/(\d),(?=\d{3}\b)/g, '$1');
   if (amount) {
     const written =
-      /^\d+(\.\d+)?$/.test(amount) && new RegExp(`(?<![\\w.])${escapeRegExp(amount)}(?!\\d|\\.\\d)`).test(plain);
+      /^\d+(\.\d+)?$/.test(amount) && new RegExp(`(?<![\\w.-])${escapeRegExp(amount)}(?![\\w-]|\\.\\d)`).test(plain);
     if (!written) throw new Error(`Say the amount to trade (${amount}) in your own message`);
   }
   if (recipient) {
@@ -173,7 +174,9 @@ export function assertInMessage(text: string, extracted: ExtractedTrade): void {
         .map(([name]) => name),
     ];
     if (key) names.push(key);
-    if (!names.some((name) => hasWord(text, name))) {
+    // A token symbol that doubles as a network alias (ETH, SOL, NEAR, BTC) does not name the network.
+    const tokens = [extracted.inputToken, extracted.outputToken].map((token) => token?.toLowerCase());
+    if (!names.some((name) => !tokens.includes(name.toLowerCase()) && hasWord(text, name))) {
       throw new Error(`Name the network (${chain}) in your own message`);
     }
   }

@@ -102,7 +102,7 @@
       },
       "SODAX_RPC_URL_BASE": {
         "type": "string",
-        "description": "RPC URL for Base. Other source networks use SODAX_RPC_URL_<NAME>, where NAME is the last part of the chain key (ETHEREUM, ARBITRUM, OPTIMISM, BSC, POLYGON, AVAX, SONIC, HYPER, LIGHTLINK, REDBELLY, KAIA, ROBINHOOD). Defaults to the network's public RPC.",
+        "description": "RPC URL for Base. Other source networks use SODAX_RPC_URL_<NAME>, where NAME is the last part of the chain key (ETHEREUM, ARBITRUM, OPTIMISM, BSC, POLYGON, AVAX, SONIC, HYPER, LIGHTLINK, REDBELLY, KAIA, ROBINHOOD). Defaults to the network's public RPC. SODAX_RPC_URL_SONIC is also used to read the wallet's SODAX hub wallet before every trade.",
         "required": false,
         "sensitive": false
       },

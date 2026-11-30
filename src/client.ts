@@ -24,21 +24,22 @@ export class SodaxApiError extends Error {
 const SUBMIT_ATTEMPTS = 7;
 const MAX_RETRY_DELAY_MS = 30_000;
 
-/** `POST /submit-tx` answered 200 but did not accept the trade. Not retried. */
-export class SodaxSubmitRejectedError extends Error {}
-
 /** Parses a `Retry-After` header (seconds or an HTTP date) into milliseconds. */
 export function parseRetryAfter(value: string | null | undefined): number | undefined {
   if (!value) return undefined;
-  if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1000;
+  if (/^\d+(\.\d+)?$/.test(value.trim())) return Math.round(Number(value.trim()) * 1000);
   const date = Date.parse(value);
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
 
-/** Whether a failed `POST /submit-tx` may be retried: rate limits, server errors and network errors. */
+/**
+ * Whether a failed `POST /submit-tx` may be retried: rate limits (429), server errors (5xx), and
+ * network failures or timeouts from `fetch`. Anything else, such as a non-JSON answer, is final.
+ */
 function isRetryable(error: unknown): boolean {
   if (error instanceof SodaxApiError) return error.status === 429 || error.status >= 500;
-  return !(error instanceof SodaxSubmitRejectedError);
+  const name = (error as { name?: string } | undefined)?.name;
+  return error instanceof TypeError || name === 'AbortError' || name === 'TimeoutError';
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -154,14 +155,14 @@ export class SodaxClient {
       try {
         const response = await this.request<{ success?: boolean; message?: string }>('/submit-tx', body);
         if (response.success === false) {
-          throw new SodaxSubmitRejectedError(
-            `SODAX API /submit-tx did not accept the trade: ${response.message ?? 'no reason given'}`
-          );
+          throw new Error(`SODAX API /submit-tx did not accept the trade: ${response.message ?? 'no reason given'}`);
         }
         return;
       } catch (error) {
         if (!isRetryable(error) || attempt >= SUBMIT_ATTEMPTS) throw error;
         const retryAfterMs = error instanceof SodaxApiError ? error.retryAfterMs : undefined;
+        // A longer wait than the cap ends the retries; the caller keeps the hash and the body.
+        if (retryAfterMs !== undefined && retryAfterMs > MAX_RETRY_DELAY_MS) throw error;
         await sleep(Math.min(retryAfterMs ?? this.#retryDelayMs * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS));
       }
     }

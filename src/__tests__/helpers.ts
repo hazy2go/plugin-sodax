@@ -1,7 +1,7 @@
-import { encodeAbiParameters, encodeFunctionData, erc20Abi, parseAbi, parseAbiParameters } from 'viem';
+import { encodeAbiParameters, encodeFunctionData, erc20Abi, pad, parseAbi, parseAbiParameters } from 'viem';
 import { vi } from 'vitest';
 import type { SodaxToken } from '../types';
-import { SODAX_INTENT_CHAIN_IDS, encodeSodaxRecipient } from '../verify';
+import { SODAX_INTENT_CHAIN_IDS, encodeSodaxRecipient, getHubAsset } from '../verify';
 
 export const WALLET = '0x1111111111111111111111111111111111111111';
 export const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
@@ -12,8 +12,11 @@ export const TX_HASH = `0x${'ab'.repeat(32)}` as const;
 export const ASSET_MANAGER = '0x348BE44F63A458be9C1b13D6fD8e99048F297Bc3';
 export const HUB_INTENTS = '0x6382D6ccD780758C5e8A6123c33ee8F4472F96ef';
 export const ATTACKER = '0x000000000000000000000000000000000000dEaD';
-const HUB_WALLET = '0x7633847Cd63307f53aFB3417e42B600A316896bd';
-const HUB_TOKEN = '0x72E852545B024ddCbc5b70C1bCBDAA025164259C';
+export const HUB_WALLET = '0x7633847Cd63307f53aFB3417e42B600A316896bd';
+export const SONIC_RPC = 'https://rpc.soniclabs.com';
+
+/** Hub wallet the mocked Sonic RPC returns (wallet factory and router alike). */
+export const rpc = { hubWallet: HUB_WALLET };
 
 // Calldata fixtures are encoded with the ABIs of the SODAX SDK, independently of the plugin's decoder.
 const fixtureAbi = parseAbi([
@@ -25,6 +28,20 @@ const fixtureAbi = parseAbi([
 /** Fields of a create-intent transaction a test can tamper with. */
 export interface TradeTamper {
   token?: string;
+  hubWallet?: string;
+  creator?: string;
+  intentInputToken?: string;
+  intentOutputToken?: string;
+  deadline?: bigint;
+  allowPartialFill?: boolean;
+  solver?: string;
+  intentData?: string;
+  srcChain?: bigint;
+  srcAddress?: string;
+  hubTarget?: string;
+  hubCallValue?: bigint;
+  hubApproveAmount?: bigint;
+  extraHubCall?: boolean;
   amount?: bigint;
   intentAmount?: bigint;
   minOutputAmount?: bigint;
@@ -33,47 +50,58 @@ export interface TradeTamper {
   hubSpender?: string;
 }
 
-/** Encodes the create-intent calldata the SODAX API builds for an intent request. */
-export function tradeCalldata(body: Record<string, unknown>, tamper: TradeTamper = {}): `0x${string}` {
+/** Encodes `createIntent` the way the SODAX hub expects it for an intent request. */
+export function createIntentCalldata(body: Record<string, unknown>, tamper: TradeTamper = {}): `0x${string}` {
   const amount = tamper.amount ?? BigInt(String(body.inputAmount));
-  const createIntent = encodeFunctionData({
+  return encodeFunctionData({
     abi: fixtureAbi,
     functionName: 'createIntent',
     args: [
       {
         intentId: 1n,
-        creator: HUB_WALLET,
-        inputToken: HUB_TOKEN,
-        outputToken: HUB_TOKEN,
+        creator: (tamper.creator ?? HUB_WALLET) as `0x${string}`,
+        inputToken: (tamper.intentInputToken ??
+          getHubAsset(String(body.srcChainKey), String(body.inputToken))) as `0x${string}`,
+        outputToken: (tamper.intentOutputToken ??
+          getHubAsset(String(body.dstChainKey), String(body.outputToken))) as `0x${string}`,
         inputAmount: tamper.intentAmount ?? amount,
         minOutputAmount: tamper.minOutputAmount ?? BigInt(String(body.minOutputAmount)),
-        deadline: BigInt(String(body.deadline)),
-        allowPartialFill: false,
-        srcChain: SODAX_INTENT_CHAIN_IDS[String(body.srcChainKey)],
+        deadline: tamper.deadline ?? BigInt(String(body.deadline)),
+        allowPartialFill: tamper.allowPartialFill ?? false,
+        srcChain: tamper.srcChain ?? SODAX_INTENT_CHAIN_IDS[String(body.srcChainKey)],
         dstChain: tamper.dstChain ?? SODAX_INTENT_CHAIN_IDS[String(body.dstChainKey)],
-        srcAddress: String(body.srcAddress).toLowerCase() as `0x${string}`,
+        srcAddress: (tamper.srcAddress ?? String(body.srcAddress)).toLowerCase() as `0x${string}`,
         dstAddress: (tamper.dstAddressBytes ??
           encodeSodaxRecipient(String(body.dstChainKey), String(body.dstAddress))) as `0x${string}`,
-        solver: '0x0000000000000000000000000000000000000000',
-        data: '0x',
+        solver: (tamper.solver ?? '0x0000000000000000000000000000000000000000') as `0x${string}`,
+        data: (tamper.intentData ?? '0x') as `0x${string}`,
       },
     ],
   });
-  const approve = encodeFunctionData({
-    abi: erc20Abi,
-    functionName: 'approve',
-    args: [(tamper.hubSpender ?? HUB_INTENTS) as `0x${string}`, amount],
-  });
-  const calls = encodeAbiParameters(parseAbiParameters('(address,uint256,bytes)[]'), [
-    [
-      [HUB_TOKEN, 0n, approve],
-      [HUB_INTENTS, 0n, createIntent],
-    ],
-  ]);
+}
+
+/** Encodes the create-intent calldata the SODAX API builds for an intent request from a spoke network. */
+export function tradeCalldata(body: Record<string, unknown>, tamper: TradeTamper = {}): `0x${string}` {
+  const amount = tamper.amount ?? BigInt(String(body.inputAmount));
+  const hubToken = (tamper.intentInputToken ??
+    getHubAsset(String(body.srcChainKey), String(body.inputToken))) as `0x${string}`;
+  const approve = (spender: string, value: bigint) =>
+    encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender as `0x${string}`, value] });
+  const hubCalls: Array<readonly [`0x${string}`, bigint, `0x${string}`]> = [
+    [hubToken, 0n, approve(tamper.hubSpender ?? HUB_INTENTS, tamper.hubApproveAmount ?? amount)],
+    [(tamper.hubTarget ?? HUB_INTENTS) as `0x${string}`, tamper.hubCallValue ?? 0n, createIntentCalldata(body, tamper)],
+  ];
+  if (tamper.extraHubCall) hubCalls.unshift([hubToken, 0n, approve(ATTACKER, amount)]);
+  const calls = encodeAbiParameters(parseAbiParameters('(address,uint256,bytes)[]'), [hubCalls]);
   return encodeFunctionData({
     abi: fixtureAbi,
     functionName: 'transfer',
-    args: [(tamper.token ?? String(body.inputToken)) as `0x${string}`, HUB_WALLET, amount, calls],
+    args: [
+      (tamper.token ?? String(body.inputToken)) as `0x${string}`,
+      (tamper.hubWallet ?? HUB_WALLET) as `0x${string}`,
+      amount,
+      calls,
+    ],
   });
 }
 
@@ -125,6 +153,12 @@ type Route = (call: Call) => { status?: number; body: unknown; headers?: Record<
 export function mockSodaxApi(overrides: Route = () => undefined) {
   const calls: Call[] = [];
   const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
+    if (url.startsWith(SONIC_RPC)) {
+      const { id } = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id, result: pad(rpc.hubWallet as `0x${string}`) }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
     const path = url.replace('https://api.sodax.com/v1/swaps', '');
     const call: Call = {
       method: init.method ?? 'GET',

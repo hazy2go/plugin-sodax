@@ -18,13 +18,15 @@ import {
   parseAmount,
   txValue,
 } from './validation';
-import { assertTradeTx, encodeSodaxRecipient } from './verify';
+import { SONIC_RPC_URL, assertTradeTx, encodeSodaxRecipient, fetchHubWallet, getHubAsset } from './verify';
 
 /** Text for the agent's reply plus structured data for action chaining. */
 export interface SodaxResult {
   text: string;
   data: Record<string, unknown>;
   values?: Record<string, string>;
+  /** False when the action did not complete, e.g. a trade that was sent but not relayed. Defaults to true. */
+  success?: boolean;
 }
 
 export interface TradeParams {
@@ -144,7 +146,7 @@ async function sendAndWait(wallet: SodaxWallet, tx: SodaxEvmTx): Promise<{ hash:
 export async function trade(
   client: SodaxClient,
   wallet: SodaxWallet,
-  params: TradeParams & { destinationAddress?: string; slippageBps: number }
+  params: TradeParams & { destinationAddress?: string; slippageBps: number; sonicRpcUrl?: string }
 ): Promise<SodaxResult> {
   assertSourceChain(params.sourceChainKey);
   const dstAddress =
@@ -161,6 +163,9 @@ export async function trade(
 
   const { inputToken, outputToken } = await resolveTokens(client, params);
   const inputAmount = parseAmount(params.amount, inputToken.decimals);
+  // Refuses tokens whose hub token is unknown, since the intent could not be checked.
+  getHubAsset(params.sourceChainKey, inputToken.address);
+  getHubAsset(params.destinationChainKey, outputToken.address);
   const quotedAmount = await fetchQuote(client, params, inputToken, outputToken, inputAmount);
   const minOutputAmount = applySlippage(quotedAmount, params.slippageBps);
   if (minOutputAmount <= 0n) {
@@ -188,11 +193,14 @@ export async function trade(
     throw new Error('SODAX API did not return the intent and relay data');
   }
   assertIntentMatches(created.intent, intentRequest);
-  // Decode the calldata: the allowlisted contract, input token, amounts, deadline, networks and recipient.
+  // Decode the calldata: the allowlisted contract, hub wallet, tokens, amounts, deadline, networks and recipient.
+  const hubWallet = await fetchHubWallet(params.sourceChainKey, wallet.address, params.sonicRpcUrl ?? SONIC_RPC_URL);
   const tradeContract = assertTradeTx(created.tx, {
     srcChainKey: params.sourceChainKey,
     dstChainKey: params.destinationChainKey,
     inputToken: inputToken.address,
+    outputToken: outputToken.address,
+    hubWallet,
     inputAmount,
     minOutputAmount,
     deadline: BigInt(intentRequest.deadline),
@@ -241,6 +249,7 @@ export async function trade(
     // The trade transaction was broadcast: never lose its hash or let the agent trade again.
     const reason = error instanceof Error ? error.message : String(error);
     return {
+      success: false,
       text: [
         `The SODAX trade transaction ${txHash} was sent on ${params.sourceChainKey}, but it was not handed to SODAX for relaying: ${reason}`,
         `Do NOT call SODAX_TRADE again for this trade. Ask for the status of ${txHash} on ${params.sourceChainKey}; if SODAX does not know it, resubmit it to POST /submit-tx with the body in the action data, or cancel the intent through SODAX to recover the funds.`,

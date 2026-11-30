@@ -19,6 +19,7 @@ import {
   getDefaultSourceChain,
   getMaxChatSlippageBps,
   getSodaxClient,
+  getSonicRpcUrl,
 } from './settings';
 import { statusTemplate, tokensTemplate, tradeTemplate } from './templates';
 import { assertInMessage, parseSlippageBps, resolveChainKey } from './validation';
@@ -85,9 +86,10 @@ function sodaxAction(definition: SodaxActionDefinition): Action {
         }
         const params = await extractParams(runtime, message, definition.template);
         const result = await definition.run(runtime, params, message);
-        await callback?.({ text: result.text, actions: [definition.name] });
+        const success = result.success !== false;
+        await callback?.({ text: result.text, actions: [definition.name], ...(success ? {} : { error: true }) });
         return {
-          success: true,
+          success,
           text: result.text,
           values: result.values,
           data: { actionName: definition.name, ...result.data },
@@ -171,6 +173,7 @@ export const tradeAction = sodaxAction({
       ...base,
       destinationAddress: params.destinationAddress,
       slippageBps: parseSlippageBps(params.slippageBps, getDefaultSlippageBps(runtime), getMaxChatSlippageBps(runtime)),
+      sonicRpcUrl: getSonicRpcUrl(runtime),
     });
   },
 });

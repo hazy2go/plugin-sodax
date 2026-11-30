@@ -26,6 +26,11 @@ export function getDefaultSourceChain(runtime: IAgentRuntime): string {
   return resolveChainKey(setting(runtime, 'SODAX_SOURCE_CHAIN')) ?? DEFAULT_SOURCE_CHAIN;
 }
 
+/** Sonic RPC used to read the wallet's SODAX hub wallet: `SODAX_RPC_URL_SONIC`, else the public Sonic RPC. */
+export function getSonicRpcUrl(runtime: IAgentRuntime): string | undefined {
+  return setting(runtime, 'SODAX_RPC_URL_SONIC');
+}
+
 /** Maximum slippage from `SODAX_SLIPPAGE_BPS`, 100 (1%) by default. */
 export function getDefaultSlippageBps(runtime: IAgentRuntime): number {
   return parseSlippageBps(setting(runtime, 'SODAX_SLIPPAGE_BPS'), DEFAULT_SLIPPAGE_BPS);

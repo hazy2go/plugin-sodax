@@ -166,5 +166,14 @@ describe('assertInMessage', () => {
     expect(() => assertInMessage('swap 10 USDCX', { inputToken: 'USDC' })).toThrow(/token to sell/);
     expect(() => assertInMessage('swap 10 USDC for ETH', { outputToken: 'SOL' })).toThrow(/token to receive/);
     expect(() => assertInMessage('swap 10 USDC on Base', { destinationChain: 'solana' })).toThrow(/network/);
+    expect(() => assertInMessage('swap 10x USDC', { amount: '10' })).toThrow(/amount/);
+    expect(() => assertInMessage('swap 1e3 USDC', { amount: '1' })).toThrow(/amount/);
+    expect(() => assertInMessage('swap 10-20 USDC', { amount: '20' })).toThrow(/amount/);
+    expect(() =>
+      assertInMessage('swap 1 ETH to SOL', { inputToken: 'ETH', outputToken: 'SOL', destinationChain: 'solana' })
+    ).toThrow(/network/);
+    expect(() =>
+      assertInMessage('swap 1 ETH to SOL', { inputToken: 'ETH', outputToken: 'SOL', sourceChain: 'ethereum' })
+    ).toThrow(/network/);
   });
 });

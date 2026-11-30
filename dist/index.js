@@ -1326,11 +1326,30 @@ async function trade(client, wallet, params) {
       if (!success) throw new Error(`The ${label} transaction ${hash} failed`);
     }
   }
-  const txHash = await wallet.sendTransaction({
-    to: created.tx.to,
-    data: created.tx.data,
-    value: txValue(created.tx)
-  });
+  let txHash;
+  try {
+    txHash = await wallet.sendTransaction({
+      to: created.tx.to,
+      data: created.tx.data,
+      value: txValue(created.tx)
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      success: false,
+      text: [
+        `Sending the SODAX trade transaction on ${params.sourceChainKey} failed (${reason}), and it may still have been broadcast.`,
+        `Do NOT call SODAX_TRADE again for this trade. Check the agent wallet's recent transactions on ${params.sourceChainKey} first.`
+      ].join("\n"),
+      values: { sodaxSourceChain: params.sourceChainKey, sodaxTradeStatus: "unknown_if_sent" },
+      data: {
+        status: "unknown_if_sent",
+        sourceChainKey: params.sourceChainKey,
+        destinationChainKey: params.destinationChainKey,
+        error: reason
+      }
+    };
+  }
   const submission = {
     txHash,
     srcChainKey: params.sourceChainKey,

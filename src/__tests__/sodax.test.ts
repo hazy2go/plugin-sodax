@@ -399,14 +399,16 @@ describe('trade safety', () => {
 
   it('reads the hub wallet from the Sonic wallet factory, or a configured Sonic RPC', async () => {
     const { fetchMock } = mockSodaxApi();
-    const { wallet } = mockWallet();
+    const { wallet, sent } = mockWallet();
     await trade(client(), wallet, params);
+    sent.length = 0;
     const call = fetchMock.mock.calls.find(([url]) => String(url).startsWith(SONIC_RPC));
     expect(JSON.parse(String(call?.[1]?.body)).params[0].to.toLowerCase()).toBe(
       '0xa0ed3047d358648f2c0583b415cffca571fdb544'
     );
     await expect(trade(client(), wallet, { ...params, sonicRpcUrl: 'https://sonic.example' })).rejects.toThrow();
     expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('https://sonic.example'))).toBe(true);
+    expect(sent).toHaveLength(0);
   });
 
   it('trades from Sonic, where the transaction calls the hub intents contract with the router hub wallet', async () => {
@@ -485,6 +487,17 @@ describe('trade safety', () => {
     const result = await trade(client(), wallet, params);
     expect(result.data).toMatchObject({ status: 'sent_not_relayed' });
     expect(calls.filter((call) => call.path === '/submit-tx')).toHaveLength(1);
+  });
+
+  it('returns unknown_if_sent when the wallet throws while sending the trade', async () => {
+    const { calls } = mockSodaxApi();
+    const { wallet } = mockWallet();
+    wallet.sendTransaction.mockRejectedValueOnce(new Error('rpc timeout'));
+    const result = await trade(client(), wallet, params);
+    expect(result.success).toBe(false);
+    expect(result.data).toMatchObject({ status: 'unknown_if_sent', error: 'rpc timeout' });
+    expect(result.text).toContain('Do NOT call SODAX_TRADE again');
+    expect(calls.some((call) => call.path === '/submit-tx')).toBe(false);
   });
 
   it('refuses calldata that is not a SODAX create-intent call', async () => {

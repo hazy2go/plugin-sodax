@@ -38,7 +38,7 @@ The plugin checks what the API returns before it signs anything:
 
 Recipient addresses are checked against the destination network's address format. In chat, the values the model extracts must appear in the latest message of the user asking to trade: the amount as a whole number (not part of a longer number, a range, an address or a word such as `10x`), the recipient address exactly, the input and output tokens as whole words, and any source or destination network by name, alias or chain key. Network aliases include common words (`base`, `near`, `icon`, `mainnet`); a word that is also one of the trade's token symbols (`ETH`, `SOL`) does not count as naming a network. These checks make it harder to slip a value from another participant's message into a trade, but they match words, not meaning: a message that happens to contain the word still passes, and a user can paste a value copied from someone else.
 
-If the receipt wait or the hand-off to SODAX fails after the trade transaction was broadcast, `SODAX_TRADE` does not throw: it returns `success: false` with `status: sent_not_relayed`, the transaction hash, the full `POST /submit-tx` body, and an explicit "Do NOT call SODAX_TRADE again".
+If the receipt wait or the hand-off to SODAX fails after the trade transaction was broadcast, `SODAX_TRADE` does not throw: it returns `success: false` with `status: sent_not_relayed`, the transaction hash, the full `POST /submit-tx` body, and an explicit "Do NOT call SODAX_TRADE again". If sending the trade transaction itself throws, it returns `success: false` with `status: unknown_if_sent` and the same warning, since the node may have accepted it.
 
 ## Networks
 

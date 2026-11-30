@@ -1,0 +1,336 @@
+import { encodeFunctionData, erc20Abi } from 'viem';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SodaxClient } from '../client';
+import { listTokens, quote, trade, tradeStatus } from '../sodax';
+import { ARB_USDC, BASE_USDC, ROUTER, SOL_USDC, TX_HASH, WALLET, mockSodaxApi, mockWallet } from './helpers';
+
+const client = () => new SodaxClient({ retryDelayMs: 0 });
+const approval = (amount: bigint, spender = ROUTER) => ({
+  from: WALLET,
+  to: BASE_USDC,
+  value: '0',
+  data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender as `0x${string}`, amount] }),
+});
+const usdcToArbitrum = {
+  sourceChainKey: '0x2105.base',
+  destinationChainKey: '0xa4b1.arbitrum',
+  inputToken: 'USDC',
+  outputToken: 'USDC',
+  amount: '10',
+};
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('SodaxClient', () => {
+  it('sends the API key header when configured and none otherwise', async () => {
+    const { calls } = mockSodaxApi();
+    await new SodaxClient({ apiKey: 'k' }).getTokens('solana');
+    await client().getTokens('solana');
+    expect(calls[0].headers['x-api-key']).toBe('k');
+    expect(calls[1].headers['x-api-key']).toBeUndefined();
+  });
+
+  it('surfaces API errors with the route and message', async () => {
+    mockSodaxApi(() => ({ status: 400, body: { message: 'bad amount' } }));
+    await expect(client().getQuote({} as never)).rejects.toThrow('SODAX API /quote returned 400: bad amount');
+  });
+
+  it('rejects a quote without an amount', async () => {
+    mockSodaxApi((call) => (call.path === '/quote' ? { body: {} } : undefined));
+    await expect(client().getQuote({} as never)).rejects.toThrow(/no quoted amount/);
+  });
+});
+
+describe('listTokens', () => {
+  it('lists one network', async () => {
+    mockSodaxApi();
+    const result = await listTokens(client(), 'solana');
+    expect(result.text).toContain('SODAX supports 2 tokens on solana');
+    expect(result.text).toContain(SOL_USDC);
+  });
+
+  it('lists every network with all', async () => {
+    mockSodaxApi();
+    const result = await listTokens(client(), 'all');
+    expect(result.data.chains).toEqual(['0x2105.base', '0xa4b1.arbitrum', 'solana']);
+  });
+
+  it('rejects an unknown network', async () => {
+    mockSodaxApi();
+    await expect(listTokens(client(), 'nowhere')).rejects.toThrow(/no tokens on nowhere/);
+  });
+});
+
+describe('quote', () => {
+  it('quotes a cross-network trade in whole units', async () => {
+    const { calls } = mockSodaxApi();
+    const result = await quote(client(), usdcToArbitrum);
+    expect(calls.find((call) => call.path === '/quote')?.body).toEqual({
+      tokenSrc: BASE_USDC,
+      tokenSrcChainKey: '0x2105.base',
+      tokenDst: ARB_USDC,
+      tokenDstChainKey: '0xa4b1.arbitrum',
+      amount: '10000000',
+      quoteType: 'exact_input',
+    });
+    expect(result.text).toContain('10 USDC on 0x2105.base -> 9.993557 USDC on 0xa4b1.arbitrum');
+    expect(calls.some((call) => call.path === '/intents')).toBe(false);
+  });
+
+  it('refuses to start from a non-EVM network', async () => {
+    mockSodaxApi();
+    await expect(quote(client(), { ...usdcToArbitrum, sourceChainKey: 'solana' })).rejects.toThrow(
+      /can only start from/
+    );
+  });
+});
+
+describe('trade', () => {
+  it('runs the full flow when the allowance is already enough', async () => {
+    const { calls } = mockSodaxApi();
+    const { wallet, sent } = mockWallet();
+    const result = await trade(client(), wallet, { ...usdcToArbitrum, slippageBps: 100 });
+
+    const intent = calls.find((call) => call.path === '/intents')?.body;
+    expect(intent).toMatchObject({
+      inputAmount: '10000000',
+      minOutputAmount: '9893621',
+      deadline: '1764500000',
+      srcAddress: WALLET,
+      dstAddress: WALLET,
+      allowPartialFill: false,
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({ to: ROUTER, data: '0xdeadbeef', value: 0n });
+    expect(calls.find((call) => call.path === '/submit-tx')?.body).toEqual({
+      txHash: `0x${'1'.padStart(64, '0')}`,
+      srcChainKey: '0x2105.base',
+      walletAddress: WALLET,
+      intent: expect.objectContaining({ intentId: '1', inputAmount: '10000000' }),
+      relayData: '0xpayload',
+    });
+    expect(result.text).toContain('minimum 9.893621');
+  });
+
+  it('sends a checked reset and approval before the trade when the allowance is too low', async () => {
+    mockSodaxApi((call) => {
+      if (call.path === '/allowance/check') return { body: { valid: false } };
+      if (call.path === '/approve') return { body: { resetTx: approval(0n), tx: approval(10_000_000n) } };
+      return undefined;
+    });
+    const { wallet, sent } = mockWallet();
+    await trade(client(), wallet, { ...usdcToArbitrum, slippageBps: 100 });
+    expect(sent.map((tx) => tx.to)).toEqual([BASE_USDC, BASE_USDC, ROUTER]);
+  });
+
+  it('refuses an approval to an unexpected spender and sends nothing', async () => {
+    mockSodaxApi((call) => {
+      if (call.path === '/allowance/check') return { body: { valid: false } };
+      if (call.path === '/approve') return { body: { tx: approval(10_000_000n, WALLET) } };
+      return undefined;
+    });
+    const { wallet, sent } = mockWallet();
+    await expect(trade(client(), wallet, { ...usdcToArbitrum, slippageBps: 100 })).rejects.toThrow(/spender/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('sends the native amount as value for a native input', async () => {
+    mockSodaxApi();
+    const { wallet, sent } = mockWallet();
+    await trade(client(), wallet, {
+      ...usdcToArbitrum,
+      destinationChainKey: 'solana',
+      inputToken: 'ETH',
+      outputToken: 'SOL',
+      amount: '0.01',
+      destinationAddress: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM',
+      slippageBps: 100,
+    });
+    expect(sent[0].value).toBe(10_000_000_000_000_000n);
+  });
+
+  it('refuses a trade transaction whose value does not match the input', async () => {
+    mockSodaxApi((call) =>
+      call.path === '/intents'
+        ? {
+            body: {
+              tx: { from: WALLET, to: ROUTER, value: '1', data: '0x1' },
+              intent: {},
+              relayData: { payload: '0x' },
+            },
+          }
+        : undefined
+    );
+    const { wallet, sent } = mockWallet();
+    await expect(trade(client(), wallet, { ...usdcToArbitrum, slippageBps: 100 })).rejects.toThrow(/does not match/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('requires a recipient for non-EVM destinations', async () => {
+    mockSodaxApi();
+    const { wallet } = mockWallet();
+    await expect(
+      trade(client(), wallet, { ...usdcToArbitrum, destinationChainKey: 'solana', slippageBps: 100 })
+    ).rejects.toThrow(/recipient address is required/);
+  });
+
+  it('stops and does not submit when the trade transaction reverts', async () => {
+    const { calls } = mockSodaxApi();
+    const { wallet } = mockWallet([false]);
+    await expect(trade(client(), wallet, { ...usdcToArbitrum, slippageBps: 100 })).rejects.toThrow(/reverted/);
+    expect(calls.some((call) => call.path === '/submit-tx')).toBe(false);
+  });
+});
+
+describe('trade safety', () => {
+  const params = { ...usdcToArbitrum, slippageBps: 100 };
+
+  it('refuses an intent that does not match the request and sends nothing', async () => {
+    mockSodaxApi((call) =>
+      call.path === '/intents'
+        ? {
+            body: {
+              tx: { from: WALLET, to: ROUTER, value: '0', data: '0x1' },
+              intent: { ...call.body, minOutputAmount: '1' },
+              relayData: { payload: '0x' },
+            },
+          }
+        : undefined
+    );
+    const { wallet, sent } = mockWallet();
+    await expect(trade(client(), wallet, params)).rejects.toThrow(/minOutputAmount does not match/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('refuses an intent with a different EVM recipient', async () => {
+    mockSodaxApi((call) =>
+      call.path === '/intents'
+        ? {
+            body: {
+              tx: { from: WALLET, to: ROUTER, value: '0', data: '0x1' },
+              intent: { ...call.body, dstAddress: ROUTER },
+              relayData: { payload: '0x' },
+            },
+          }
+        : undefined
+    );
+    const { wallet, sent } = mockWallet();
+    await expect(trade(client(), wallet, params)).rejects.toThrow(/dstAddress does not match/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('refuses malformed recipients before calling the API for an intent', async () => {
+    const { calls } = mockSodaxApi();
+    const { wallet } = mockWallet();
+    await expect(trade(client(), wallet, { ...params, destinationAddress: '0x1234' })).rejects.toThrow(
+      /not a valid recipient address on 0xa4b1.arbitrum/
+    );
+    await expect(
+      trade(client(), wallet, { ...params, destinationChainKey: 'solana', destinationAddress: '0xabc' })
+    ).rejects.toThrow(/not a valid recipient address on solana/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('retries POST /submit-tx on 429 and 5xx', async () => {
+    let failures = 2;
+    const { calls } = mockSodaxApi((call) =>
+      call.path === '/submit-tx' && failures-- > 0 ? { status: failures ? 429 : 503, body: {} } : undefined
+    );
+    const { wallet } = mockWallet();
+    await trade(client(), wallet, params);
+    expect(calls.filter((call) => call.path === '/submit-tx')).toHaveLength(3);
+  });
+
+  it('refuses an intent with a different solver', async () => {
+    mockSodaxApi((call) =>
+      call.path === '/intents'
+        ? {
+            body: {
+              tx: { from: WALLET, to: ROUTER, value: '0', data: '0x1' },
+              intent: { ...call.body, solver: ROUTER },
+              relayData: { payload: '0x' },
+            },
+          }
+        : undefined
+    );
+    const { wallet, sent } = mockWallet();
+    await expect(trade(client(), wallet, params)).rejects.toThrow(/solver does not match/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('waits for Retry-After on 429', async () => {
+    let first = true;
+    const { fetchMock } = mockSodaxApi();
+    const route = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/submit-tx') && first) {
+        first = false;
+        return new Response('{}', { status: 429, headers: { 'retry-after': '0.01' } });
+      }
+      return route(url, init);
+    });
+    const { wallet } = mockWallet();
+    await expect(trade(client(), wallet, params)).resolves.toMatchObject({
+      values: { sodaxSourceChain: '0x2105.base' },
+    });
+  });
+
+  it('keeps the transaction hash and submission body when the hand-off fails after broadcast', async () => {
+    const { calls } = mockSodaxApi((call) =>
+      call.path === '/submit-tx' ? { status: 400, body: { message: 'bad relay data' } } : undefined
+    );
+    const { wallet } = mockWallet();
+    const error = await trade(client(), wallet, params).catch((e: Error) => e);
+    expect(String(error)).toContain(`The trade transaction 0x${'1'.padStart(64, '0')} was sent on 0x2105.base`);
+    expect(String(error)).toContain('bad relay data');
+    expect(String(error)).toContain('"relayData":"0xpayload"');
+    expect(calls.filter((call) => call.path === '/submit-tx')).toHaveLength(1);
+  });
+
+  it('keeps the transaction hash when the receipt cannot be read', async () => {
+    mockSodaxApi();
+    const { wallet } = mockWallet();
+    wallet.waitForReceipt.mockRejectedValueOnce(new Error('timeout'));
+    await expect(trade(client(), wallet, params)).rejects.toThrow(/was sent on 0x2105.base.*timeout/);
+  });
+
+  it('stops when the approval reverts', async () => {
+    mockSodaxApi((call) => {
+      if (call.path === '/allowance/check') return { body: { valid: false } };
+      if (call.path === '/approve') return { body: { tx: approval(10_000_000n) } };
+      return undefined;
+    });
+    const { wallet, sent } = mockWallet([false]);
+    await expect(trade(client(), wallet, params)).rejects.toThrow(/approval transaction .* failed/);
+    expect(sent).toHaveLength(1);
+  });
+});
+
+describe('tradeStatus', () => {
+  it('reports a solved trade', async () => {
+    mockSodaxApi();
+    const result = await tradeStatus(client(), TX_HASH, '0x2105.base');
+    expect(result.text).toContain('solved');
+    expect(result.text).toContain('filled on the destination network');
+  });
+
+  it('reports a failure and whether the intent is still open', async () => {
+    mockSodaxApi(() => ({ body: { data: { status: 'failed', userMessage: 'expired' } } }));
+    const result = await tradeStatus(client(), TX_HASH, '0x2105.base');
+    expect(result.text).toContain('The trade failed: expired');
+    expect(result.text).toContain('may still be open');
+  });
+
+  it('reports a trade SODAX does not know as not found', async () => {
+    mockSodaxApi(() => ({ status: 404, body: { message: 'Swap transaction not found' } }));
+    const result = await tradeStatus(client(), TX_HASH, '0x2105.base');
+    expect(result.text).toContain('SODAX has no trade');
+    expect(result.values).toEqual({ sodaxTradeStatus: 'not_found' });
+  });
+
+  it('rejects a malformed hash before calling the API', async () => {
+    const { calls } = mockSodaxApi();
+    await expect(tradeStatus(client(), '0x1234', '0x2105.base')).rejects.toThrow(/Invalid transaction hash/);
+    expect(calls).toHaveLength(0);
+  });
+});

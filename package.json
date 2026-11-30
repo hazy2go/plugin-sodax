@@ -1,0 +1,117 @@
+{
+  "name": "plugin-sodax",
+  "description": "ElizaOS plugin for same-network and cross-network trades through the SODAX API",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "packageType": "plugin",
+  "platform": "node",
+  "license": "MIT",
+  "author": "hazy2go",
+  "keywords": [
+    "plugin",
+    "elizaos",
+    "sodax",
+    "cross-network",
+    "trade",
+    "defi"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hazy2go/plugin-sodax.git"
+  },
+  "homepage": "https://github.com/hazy2go/plugin-sodax#readme",
+  "bugs": {
+    "url": "https://github.com/hazy2go/plugin-sodax/issues"
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "prettier --check ./src && tsc --noEmit",
+    "format": "prettier --write ./src"
+  },
+  "dependencies": {
+    "viem": "^2.58.8"
+  },
+  "peerDependencies": {
+    "@elizaos/core": "^1.7.0"
+  },
+  "devDependencies": {
+    "@elizaos/core": "1.7.2",
+    "@types/node": "^26.6.11",
+    "prettier": "^3.10.1",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "agentConfig": {
+    "pluginType": "elizaos:plugin:1.0.0",
+    "pluginParameters": {
+      "SODAX_EVM_PRIVATE_KEY": {
+        "type": "string",
+        "description": "0x-prefixed private key of the agent wallet that sends trades. Falls back to EVM_PRIVATE_KEY. Without it the plugin is read-only (token lists, quotes, trade status).",
+        "required": false,
+        "sensitive": true
+      },
+      "SODAX_TRADE_ALLOWED_ENTITIES": {
+        "type": "string",
+        "description": "Comma-separated entity IDs allowed to trigger trades. When unset, anyone who can message the agent can ask it to trade.",
+        "required": false,
+        "sensitive": false
+      },
+      "SODAX_SOURCE_CHAIN": {
+        "type": "string",
+        "description": "Network trades start from when the user names none, as a name or SODAX chain key (e.g. base or 0x2105.base).",
+        "required": false,
+        "default": "0x2105.base",
+        "sensitive": false
+      },
+      "SODAX_SLIPPAGE_BPS": {
+        "type": "string",
+        "description": "Default maximum slippage in basis points (100 = 1%, at most 5000).",
+        "required": false,
+        "default": "100",
+        "sensitive": false
+      },
+      "SODAX_RPC_URL_BASE": {
+        "type": "string",
+        "description": "RPC URL for Base. Other source networks use SODAX_RPC_URL_<NAME>, where NAME is the last part of the chain key (ETHEREUM, ARBITRUM, OPTIMISM, BSC, POLYGON, AVAX, SONIC, HYPER, LIGHTLINK, REDBELLY, KAIA, ROBINHOOD). Defaults to the network's public RPC.",
+        "required": false,
+        "sensitive": false
+      },
+      "SODAX_API_KEY": {
+        "type": "string",
+        "description": "Optional SODAX partner API key from https://portal.sodax.com, sent as the x-api-key header.",
+        "required": false,
+        "sensitive": true
+      },
+      "SODAX_API_URL": {
+        "type": "string",
+        "description": "Base URL of the SODAX Swaps API.",
+        "required": false,
+        "default": "https://api.sodax.com/v1/swaps",
+        "sensitive": false
+      }
+    }
+  }
+}

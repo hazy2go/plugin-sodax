@@ -45,6 +45,7 @@ var SODAX_SOURCE_CHAINS = {
   "0xa86a.avax": avalanche
 };
 var SODAX_EVM_CHAIN_KEYS = /* @__PURE__ */ new Set([...Object.keys(SODAX_SOURCE_CHAINS), "hedera"]);
+var SODAX_DEFAULT_RECIPIENT_CHAIN_KEYS = new Set(Object.keys(SODAX_SOURCE_CHAINS));
 var SODAX_CHAIN_ALIASES = {
   eth: "ethereum",
   ethereum: "ethereum",
@@ -107,7 +108,18 @@ var SodaxApiError = class extends Error {
 };
 var SUBMIT_ATTEMPTS = 7;
 var MAX_RETRY_DELAY_MS = 3e4;
-var NOT_ACCEPTED = 0;
+var SodaxSubmitRejectedError = class extends Error {
+};
+function parseRetryAfter(value) {
+  if (!value) return void 0;
+  if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1e3;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? void 0 : Math.max(0, date - Date.now());
+}
+function isRetryable(error) {
+  if (error instanceof SodaxApiError) return error.status === 429 || error.status >= 500;
+  return !(error instanceof SodaxSubmitRejectedError);
+}
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var SodaxClient = class {
   baseUrl;
@@ -138,11 +150,10 @@ var SodaxClient = class {
     const route = path.split("?")[0];
     if (!response.ok) {
       const message = json && typeof json === "object" && "message" in json ? String(json.message) : text.slice(0, 200);
-      const retryAfter = Number(response.headers.get("retry-after"));
       throw new SodaxApiError(
         `SODAX API ${route} returned ${response.status}: ${message}`,
         response.status,
-        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1e3 : void 0
+        parseRetryAfter(response.headers.get("retry-after"))
       );
     }
     if (json === void 0) {
@@ -185,12 +196,14 @@ var SodaxClient = class {
     for (let attempt = 1; ; attempt++) {
       try {
         const response = await this.request("/submit-tx", body);
-        if (response.success === false)
-          throw new SodaxApiError("SODAX API /submit-tx did not accept the trade", NOT_ACCEPTED);
+        if (response.success === false) {
+          throw new SodaxSubmitRejectedError(
+            `SODAX API /submit-tx did not accept the trade: ${response.message ?? "no reason given"}`
+          );
+        }
         return;
       } catch (error) {
-        const status = error instanceof SodaxApiError ? error.status : NOT_ACCEPTED;
-        if (status !== NOT_ACCEPTED && status !== 429 && status < 500 || attempt >= SUBMIT_ATTEMPTS) throw error;
+        if (!isRetryable(error) || attempt >= SUBMIT_ATTEMPTS) throw error;
         const retryAfterMs = error instanceof SodaxApiError ? error.retryAfterMs : void 0;
         await sleep(Math.min(retryAfterMs ?? this.#retryDelayMs * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS));
       }
@@ -280,16 +293,39 @@ function assertIntentMatches(intent, request) {
     mismatch("dstAddress");
   }
 }
-function assertInMessage(text, amount, recipient) {
+var escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function hasWord(text, word) {
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(word)}(?![A-Za-z0-9_])`, "i").test(text);
+}
+function assertInMessage(text, extracted) {
+  const { amount, destinationAddress: recipient } = extracted;
   const plain = text.replace(/(\d),(?=\d{3}\b)/g, "$1");
   if (amount) {
-    const written = /^\d+(\.\d+)?$/.test(amount) && plain.split(/[^\d.]+/).some((word) => word.replace(/\.$/, "") === amount);
+    const written = /^\d+(\.\d+)?$/.test(amount) && new RegExp(`(?<![\\w.])${escapeRegExp(amount)}(?!\\d|\\.\\d)`).test(plain);
     if (!written) throw new Error(`Say the amount to trade (${amount}) in your own message`);
   }
   if (recipient) {
     const evm = /^0x[a-fA-F0-9]{40}$/.test(recipient);
     const written = text.split(/[^0-9A-Za-z._-]+/).some((word) => evm ? word.toLowerCase() === recipient.toLowerCase() : word === recipient);
     if (!written) throw new Error("Write the recipient address in your own message to trade to it");
+  }
+  for (const [label, token] of [
+    ["token to sell", extracted.inputToken],
+    ["token to receive", extracted.outputToken]
+  ]) {
+    if (token && !hasWord(text, token)) throw new Error(`Name the ${label} (${token}) in your own message`);
+  }
+  for (const chain of [extracted.sourceChain, extracted.destinationChain]) {
+    if (!chain) continue;
+    const key = resolveChainKey(chain);
+    const names = [
+      chain,
+      ...Object.entries(SODAX_CHAIN_ALIASES).filter(([, k]) => k === key).map(([name]) => name)
+    ];
+    if (key) names.push(key);
+    if (!names.some((name) => hasWord(text, name))) {
+      throw new Error(`Name the network (${chain}) in your own message`);
+    }
   }
 }
 function applySlippage(quotedAmount, slippageBps) {
@@ -327,6 +363,249 @@ function assertApprovalTx(tx, tokenAddress, spender, expectedAmount) {
   if (approvedAmount !== expectedAmount) {
     throw new Error(`SODAX approval amount ${approvedAmount} does not match the expected amount ${expectedAmount}`);
   }
+}
+
+// src/verify.ts
+import {
+  bytesToHex,
+  decodeAbiParameters,
+  decodeFunctionData as decodeFunctionData2,
+  erc20Abi as erc20Abi2,
+  isAddress as isAddress2,
+  parseAbi,
+  parseAbiParameters,
+  sha256,
+  stringToHex
+} from "viem";
+var SODAX_HUB_INTENTS_CONTRACT = "0x6382D6ccD780758C5e8A6123c33ee8F4472F96ef";
+var ASSET_MANAGER_SHARED = "0x348BE44F63A458be9C1b13D6fD8e99048F297Bc3";
+var ASSET_MANAGER_ETHEREUM = "0x39E77f86C1B1f3fbAb362A82b49D2E86C09659B4";
+var ASSET_MANAGER_ROBINHOOD = "0x0df73542cC68bDC01b361d231c60F726B0e0bC05";
+var SODAX_TRADE_CONTRACTS = {
+  sonic: SODAX_HUB_INTENTS_CONTRACT,
+  ethereum: ASSET_MANAGER_ETHEREUM,
+  redbelly: ASSET_MANAGER_ETHEREUM,
+  "0xa86a.avax": "0x5bDD1E1C5173F4c912cC919742FB94A55ECfaf86",
+  "0xa4b1.arbitrum": ASSET_MANAGER_SHARED,
+  "0x2105.base": ASSET_MANAGER_SHARED,
+  "0xa.optimism": ASSET_MANAGER_SHARED,
+  "0x38.bsc": ASSET_MANAGER_SHARED,
+  "0x89.polygon": ASSET_MANAGER_SHARED,
+  hyper: "0xAfd6A6e4287A511D3BAAd013093815268846FBb7",
+  lightlink: "0x4A1C82744cDDeE675A255fB289Cb0917A482e7C7",
+  "0x2019.kaia": "0x6D2126DB97dd88AfA85127253807D04A066b6746",
+  robinhood: ASSET_MANAGER_ROBINHOOD
+};
+var SODAX_INTENT_CHAIN_IDS = {
+  "0xa86a.avax": 6n,
+  "0xa4b1.arbitrum": 23n,
+  "0x2105.base": 30n,
+  "0x38.bsc": 4n,
+  "injective-1": 19n,
+  sonic: 146n,
+  "0xa.optimism": 24n,
+  "0x89.polygon": 5n,
+  solana: 1n,
+  sui: 21n,
+  stellar: 27n,
+  "0x1.icon": 1768124270n,
+  hyper: 26745n,
+  lightlink: 27756n,
+  near: 15n,
+  ethereum: 2n,
+  bitcoin: 627463n,
+  redbelly: 726564n,
+  "0x2019.kaia": 27489n,
+  stacks: 60n,
+  hedera: 18501n,
+  robinhood: 21071n
+};
+var EVM_RECIPIENT_CHAINS = /* @__PURE__ */ new Set([
+  "sonic",
+  "ethereum",
+  "redbelly",
+  "0xa86a.avax",
+  "0xa4b1.arbitrum",
+  "0x2105.base",
+  "0xa.optimism",
+  "0x38.bsc",
+  "0x89.polygon",
+  "hyper",
+  "lightlink",
+  "0x2019.kaia",
+  "robinhood",
+  "hedera"
+]);
+var assetManagerAbi = parseAbi(["function transfer(address token, bytes to, uint256 amount, bytes data) payable"]);
+var intentsAbi = parseAbi([
+  "struct Intent { uint256 intentId; address creator; address inputToken; address outputToken; uint256 inputAmount; uint256 minOutputAmount; uint256 deadline; bool allowPartialFill; uint256 srcChain; uint256 dstChain; bytes srcAddress; bytes dstAddress; address solver; bytes data; }",
+  "function createIntent(Intent intent)"
+]);
+var hubCallsParameters = parseAbiParameters("(address,uint256,bytes)[]");
+var BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+var BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+var C32_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+function base58Decode(input) {
+  let value = 0n;
+  for (const char of input) {
+    const digit = BASE58_ALPHABET.indexOf(char);
+    if (digit < 0) throw new Error(`Invalid base58 character in ${input}`);
+    value = value * 58n + BigInt(digit);
+  }
+  const bytes = [];
+  while (value > 0n) {
+    bytes.unshift(Number(value & 0xffn));
+    value >>= 8n;
+  }
+  for (const char of input) {
+    if (char !== "1") break;
+    bytes.unshift(0);
+  }
+  return Uint8Array.from(bytes);
+}
+function base32Decode(input) {
+  let bits = 0;
+  let buffer = 0;
+  const bytes = [];
+  for (const char of input) {
+    const digit = BASE32_ALPHABET.indexOf(char);
+    if (digit < 0) throw new Error(`Invalid base32 character in ${input}`);
+    buffer = buffer << 5 | digit;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push(buffer >> bits & 255);
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+function crc16Xmodem(bytes) {
+  let crc = 0;
+  for (const byte of bytes) {
+    crc ^= byte << 8;
+    for (let i = 0; i < 8; i++) {
+      crc = crc & 32768 ? (crc << 1 ^ 4129) & 65535 : crc << 1 & 65535;
+    }
+  }
+  return crc;
+}
+function encodeStellarAccount(address) {
+  const raw = base32Decode(address);
+  if (!/^G[A-Z2-7]{55}$/.test(address) || raw.length !== 35 || raw[0] !== 6 << 3) {
+    throw new Error(`${address} is not a Stellar account address`);
+  }
+  const checksum = raw[33] | raw[34] << 8;
+  if (crc16Xmodem(raw.subarray(0, 33)) !== checksum) {
+    throw new Error(`${address} has an invalid Stellar checksum`);
+  }
+  return `0x000000120000000000000000${bytesToHex(raw.subarray(1, 33)).slice(2)}`;
+}
+function encodeStacksPrincipal(address) {
+  if (!/^S[0-9A-HJKMNP-TV-Z]{39,40}$/.test(address)) {
+    throw new Error(`${address} is not a Stacks standard principal`);
+  }
+  const version = C32_ALPHABET.indexOf(address[1]);
+  let value = 0n;
+  for (const char of address.slice(2)) value = value * 32n + BigInt(C32_ALPHABET.indexOf(char));
+  const hex = value.toString(16).padStart(48, "0");
+  if (hex.length !== 48) throw new Error(`${address} is not a Stacks standard principal`);
+  const hash160 = hex.slice(0, 40);
+  const versionHex = version.toString(16).padStart(2, "0");
+  const checksum = sha256(sha256(`0x${versionHex}${hash160}`)).slice(2, 10);
+  if (checksum !== hex.slice(40)) throw new Error(`${address} has an invalid Stacks checksum`);
+  return `0x05${versionHex}${hash160}`;
+}
+function encodeSodaxRecipient(chainKey, address) {
+  if (EVM_RECIPIENT_CHAINS.has(chainKey)) {
+    if (!isAddress2(address, { strict: false })) throw new Error(`${address} is not an EVM address`);
+    return address.toLowerCase();
+  }
+  switch (chainKey) {
+    case "solana": {
+      const bytes = base58Decode(address);
+      if (bytes.length !== 32) throw new Error(`${address} is not a Solana address`);
+      return bytesToHex(bytes);
+    }
+    case "sui":
+      if (!/^0x[0-9a-fA-F]{64}$/.test(address)) throw new Error(`${address} is not a full Sui address`);
+      return address.toLowerCase();
+    case "stellar":
+      return encodeStellarAccount(address);
+    case "stacks":
+      return encodeStacksPrincipal(address);
+    case "0x1.icon":
+      if (!/^(hx|cx)[0-9a-f]{40}$/.test(address)) throw new Error(`${address} is not an ICON address`);
+      return `0x${address.startsWith("cx") ? "01" : "00"}${address.slice(2)}`;
+    case "near":
+    case "injective-1":
+      return stringToHex(address);
+    case "bitcoin":
+      return stringToHex(/^bc1/i.test(address) ? address.toLowerCase() : address);
+    default:
+      throw new Error(`Recipients on ${chainKey} cannot be verified by this plugin, so trades to it are refused`);
+  }
+}
+var sameAddress = (a, b) => a.toLowerCase() === b.toLowerCase();
+function getTradeContract(srcChainKey) {
+  const contract = SODAX_TRADE_CONTRACTS[srcChainKey];
+  if (!contract) throw new Error(`No known SODAX trade contract on ${srcChainKey}`);
+  return contract;
+}
+function decodeCreateIntent(data) {
+  const decoded = decodeFunctionData2({ abi: intentsAbi, data });
+  return decoded.args[0];
+}
+function assertTradeTx(tx, expected) {
+  const contract = getTradeContract(expected.srcChainKey);
+  if (!sameAddress(tx.to, contract)) {
+    throw new Error(
+      `SODAX trade transaction targets ${tx.to}, not the SODAX contract ${contract} on ${expected.srcChainKey}`
+    );
+  }
+  const fail = (what) => {
+    throw new Error(`SODAX trade calldata does not match the request: ${what}`);
+  };
+  let intent;
+  try {
+    if (expected.srcChainKey === "sonic") {
+      intent = decodeCreateIntent(tx.data);
+      if (!sameAddress(intent.inputToken, expected.inputToken)) fail("input token");
+    } else {
+      const transfer = decodeFunctionData2({ abi: assetManagerAbi, data: tx.data });
+      const [token, hubWallet, amount, data] = transfer.args;
+      if (!sameAddress(token, expected.inputToken)) fail("input token");
+      if (amount !== expected.inputAmount) fail("input amount");
+      const [calls] = decodeAbiParameters(hubCallsParameters, data);
+      if (calls.length < 1 || calls.length > 2) fail("hub calls");
+      const [target, value, createIntentData] = calls[calls.length - 1];
+      if (!sameAddress(target, SODAX_HUB_INTENTS_CONTRACT) || value !== 0n) fail("hub intents call");
+      intent = decodeCreateIntent(createIntentData);
+      if (!sameAddress(hubWallet, intent.creator)) fail("hub wallet");
+      if (calls.length === 2) {
+        const [approveTarget, approveValue, approveData] = calls[0];
+        const approve = decodeFunctionData2({ abi: erc20Abi2, data: approveData });
+        if (approve.functionName !== "approve" || approveValue !== 0n || !sameAddress(approveTarget, intent.inputToken) || !sameAddress(approve.args[0], SODAX_HUB_INTENTS_CONTRACT) || approve.args[1] !== expected.inputAmount) {
+          fail("hub approval");
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("SODAX trade calldata")) throw error;
+    throw new Error("SODAX trade calldata could not be decoded as a SODAX create-intent call");
+  }
+  if (intent.inputAmount !== expected.inputAmount) fail("intent input amount");
+  if (intent.minOutputAmount !== expected.minOutputAmount) fail("minimum output amount");
+  if (intent.deadline !== expected.deadline) fail("deadline");
+  if (intent.allowPartialFill !== false) fail("partial fill");
+  if (!sameAddress(intent.solver, "0x0000000000000000000000000000000000000000")) fail("solver");
+  if (intent.data !== "0x") fail("intent data");
+  if (intent.srcChain !== SODAX_INTENT_CHAIN_IDS[expected.srcChainKey]) fail("source network");
+  if (intent.dstChain !== SODAX_INTENT_CHAIN_IDS[expected.dstChainKey]) fail("destination network");
+  if (intent.srcAddress.toLowerCase() !== expected.srcAddress.toLowerCase()) fail("sender");
+  if (intent.dstAddress.toLowerCase() !== encodeSodaxRecipient(expected.dstChainKey, expected.dstAddress)) {
+    fail("recipient");
+  }
+  return contract;
 }
 
 // src/sodax.ts
@@ -415,13 +694,14 @@ async function sendAndWait(wallet, tx) {
 }
 async function trade(client, wallet, params) {
   assertSourceChain(params.sourceChainKey);
-  const dstAddress = params.destinationAddress || (SODAX_EVM_CHAIN_KEYS.has(params.destinationChainKey) ? wallet.address : void 0);
+  const dstAddress = params.destinationAddress || (SODAX_DEFAULT_RECIPIENT_CHAIN_KEYS.has(params.destinationChainKey) ? wallet.address : void 0);
   if (!dstAddress) {
     throw new Error(
-      `A recipient address is required when trading to ${params.destinationChainKey}, because it is not an EVM network`
+      `A recipient address is required when trading to ${params.destinationChainKey}, because the agent wallet cannot be assumed to receive there`
     );
   }
   assertRecipient(dstAddress, params.destinationChainKey);
+  encodeSodaxRecipient(params.destinationChainKey, dstAddress);
   const { inputToken, outputToken } = await resolveTokens(client, params);
   const inputAmount = parseAmount(params.amount, inputToken.decimals);
   const quotedAmount = await fetchQuote(client, params, inputToken, outputToken, inputAmount);
@@ -449,6 +729,16 @@ async function trade(client, wallet, params) {
     throw new Error("SODAX API did not return the intent and relay data");
   }
   assertIntentMatches(created.intent, intentRequest);
+  const tradeContract = assertTradeTx(created.tx, {
+    srcChainKey: params.sourceChainKey,
+    dstChainKey: params.destinationChainKey,
+    inputToken: inputToken.address,
+    inputAmount,
+    minOutputAmount,
+    deadline: BigInt(intentRequest.deadline),
+    srcAddress: wallet.address,
+    dstAddress
+  });
   const expectedValue = isNativeToken(inputToken) ? inputAmount : 0n;
   if (txValue(created.tx) !== expectedValue) {
     throw new Error(
@@ -464,7 +754,7 @@ async function trade(client, wallet, params) {
     for (const [label, tx, amount] of steps) {
       if (!tx) continue;
       assertTxFromWallet(tx, wallet.address, label);
-      assertApprovalTx(tx, inputToken.address, created.tx.to, amount);
+      assertApprovalTx(tx, inputToken.address, tradeContract, amount);
       const { hash, success } = await sendAndWait(wallet, tx);
       if (!success) throw new Error(`The ${label} transaction ${hash} failed`);
     }
@@ -487,9 +777,21 @@ async function trade(client, wallet, params) {
     if (!reverted) await client.submitTx(submission);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `The trade transaction ${txHash} was sent on ${params.sourceChainKey}, but handing it to SODAX failed: ${reason}. Resubmit it to POST /submit-tx with this body: ${JSON.stringify(submission)}`
-    );
+    return {
+      text: [
+        `The SODAX trade transaction ${txHash} was sent on ${params.sourceChainKey}, but it was not handed to SODAX for relaying: ${reason}`,
+        `Do NOT call SODAX_TRADE again for this trade. Ask for the status of ${txHash} on ${params.sourceChainKey}; if SODAX does not know it, resubmit it to POST /submit-tx with the body in the action data, or cancel the intent through SODAX to recover the funds.`
+      ].join("\n"),
+      values: { sodaxTxHash: txHash, sodaxSourceChain: params.sourceChainKey, sodaxTradeStatus: "sent_not_relayed" },
+      data: {
+        status: "sent_not_relayed",
+        txHash,
+        sourceChainKey: params.sourceChainKey,
+        destinationChainKey: params.destinationChainKey,
+        error: reason,
+        submission
+      }
+    };
   }
   if (reverted) throw new Error(`The trade transaction ${txHash} reverted`);
   const expected = formatUnits(quotedAmount, outputToken.decimals);
@@ -502,8 +804,9 @@ async function trade(client, wallet, params) {
       `- Recipient: ${dstAddress}`,
       `Settlement is asynchronous; ask for the status of ${txHash} to follow it.`
     ].join("\n"),
-    values: { sodaxTxHash: txHash, sodaxSourceChain: params.sourceChainKey },
+    values: { sodaxTxHash: txHash, sodaxSourceChain: params.sourceChainKey, sodaxTradeStatus: "submitted" },
     data: {
+      status: "submitted",
       txHash,
       sourceChainKey: params.sourceChainKey,
       destinationChainKey: params.destinationChainKey,
@@ -533,7 +836,7 @@ async function tradeStatus(client, txHash, sourceChainKey) {
   const status = data.status ?? "unknown";
   const lines = [`SODAX trade ${txHash} on ${sourceChainKey}: ${status}`];
   if (status === "solved") {
-    lines.push("The trade was filled on the destination network.");
+    lines.push("A solver filled the intent; funds on the destination network can take a few minutes to arrive.");
   } else if (status === "failed") {
     lines.push(`The trade failed: ${data.userMessage ?? data.failureReason ?? "no reason given"}`);
     if (data.intentCancelled !== true) {
@@ -581,8 +884,10 @@ function getMaxChatSlippageBps(runtime) {
 function canTrade(runtime, message) {
   if (getPrivateKey(runtime) === void 0) return false;
   const allowed = setting(runtime, "SODAX_TRADE_ALLOWED_ENTITIES");
-  if (!allowed) return true;
-  return allowed.split(",").map((id) => id.trim()).includes(String(message.entityId));
+  if (allowed) {
+    return allowed.split(",").map((id) => id.trim()).filter((id) => id !== "").includes(String(message.entityId));
+  }
+  return setting(runtime, "SODAX_TRADE_ALLOW_ANYONE")?.toLowerCase() === "true";
 }
 function createSodaxWallet(runtime, chainKey) {
   const privateKey = getPrivateKey(runtime);
@@ -706,7 +1011,7 @@ function sodaxAction(definition) {
       try {
         if (definition.requiresWallet && !canTrade(runtime, message)) {
           throw new Error(
-            "Trading needs SODAX_EVM_PRIVATE_KEY (or EVM_PRIVATE_KEY) set to a 0x-prefixed private key, and the sender must be listed in SODAX_TRADE_ALLOWED_ENTITIES when it is set"
+            "Trading needs SODAX_EVM_PRIVATE_KEY (or EVM_PRIVATE_KEY) set to a 0x-prefixed private key, and the sender listed in SODAX_TRADE_ALLOWED_ENTITIES (or SODAX_TRADE_ALLOW_ANYONE=true)"
           );
         }
         const params = await extractParams(runtime, message, definition.template);
@@ -785,7 +1090,7 @@ var tradeAction = sodaxAction({
   ],
   run: async (runtime, params, message) => {
     const base2 = tradeParams(runtime, params);
-    assertInMessage(message.content.text ?? "", params.amount, params.destinationAddress);
+    assertInMessage(message.content.text ?? "", params);
     return trade(getSodaxClient(runtime), createSodaxWallet(runtime, base2.sourceChainKey), {
       ...base2,
       destinationAddress: params.destinationAddress,
@@ -796,7 +1101,7 @@ var tradeAction = sodaxAction({
 var tradeStatusAction = sodaxAction({
   name: "SODAX_TRADE_STATUS",
   similes: ["SODAX_STATUS", "CHECK_SODAX_TRADE"],
-  description: "Check whether a SODAX trade is still in progress, solved (filled on the destination network) or failed, from its source transaction hash. Read-only.",
+  description: "Check whether a SODAX trade is still in progress, solved or failed, from its source transaction hash. Solved: a solver filled the intent; funds on the destination network can take a few minutes to arrive. Read-only.",
   template: statusTemplate,
   examples: [
     [
@@ -826,7 +1131,7 @@ var tradeStatusAction = sodaxAction({
 var sodaxWalletProvider = {
   name: "SODAX_WALLET",
   description: "The agent wallet SODAX trades are sent from and the default source network",
-  get: async (runtime) => {
+  get: async (runtime, message) => {
     const privateKey = getPrivateKey(runtime);
     const sourceChain = getDefaultSourceChain(runtime);
     if (!privateKey) {
@@ -837,10 +1142,11 @@ var sodaxWalletProvider = {
       };
     }
     const address = privateKeyToAccount2(privateKey).address;
+    const allowed = canTrade(runtime, message);
     return {
-      text: `SODAX trading wallet: ${address}. Trades start from ${sourceChain} unless the user names another network.`,
+      text: allowed ? `SODAX trading wallet: ${address}. Trades start from ${sourceChain} unless the user names another network.` : `SODAX trading wallet: ${address}. This sender may not trade (not in SODAX_TRADE_ALLOWED_ENTITIES); quotes, token lists and trade status still work.`,
       values: { sodaxWalletAddress: address, sodaxSourceChain: sourceChain },
-      data: { address, sourceChain, canTrade: true }
+      data: { address, sourceChain, canTrade: allowed }
     };
   }
 };

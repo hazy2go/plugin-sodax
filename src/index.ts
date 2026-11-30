@@ -1,12 +1,12 @@
 import type { Plugin, Provider } from '@elizaos/core';
 import { privateKeyToAccount } from 'viem/accounts';
 import { getQuoteAction, getTokensAction, tradeAction, tradeStatusAction } from './actions';
-import { getDefaultSourceChain, getPrivateKey } from './settings';
+import { canTrade, getDefaultSourceChain, getPrivateKey } from './settings';
 
 export const sodaxWalletProvider: Provider = {
   name: 'SODAX_WALLET',
   description: 'The agent wallet SODAX trades are sent from and the default source network',
-  get: async (runtime) => {
+  get: async (runtime, message) => {
     const privateKey = getPrivateKey(runtime);
     const sourceChain = getDefaultSourceChain(runtime);
     if (!privateKey) {
@@ -17,10 +17,13 @@ export const sodaxWalletProvider: Provider = {
       };
     }
     const address = privateKeyToAccount(privateKey).address;
+    const allowed = canTrade(runtime, message);
     return {
-      text: `SODAX trading wallet: ${address}. Trades start from ${sourceChain} unless the user names another network.`,
+      text: allowed
+        ? `SODAX trading wallet: ${address}. Trades start from ${sourceChain} unless the user names another network.`
+        : `SODAX trading wallet: ${address}. This sender may not trade (not in SODAX_TRADE_ALLOWED_ENTITIES); quotes, token lists and trade status still work.`,
       values: { sodaxWalletAddress: address, sodaxSourceChain: sourceChain },
-      data: { address, sourceChain, canTrade: true },
+      data: { address, sourceChain, canTrade: allowed },
     };
   },
 };

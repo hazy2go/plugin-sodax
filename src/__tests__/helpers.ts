@@ -1,12 +1,104 @@
+import { encodeAbiParameters, encodeFunctionData, erc20Abi, parseAbi, parseAbiParameters } from 'viem';
 import { vi } from 'vitest';
 import type { SodaxToken } from '../types';
+import { SODAX_INTENT_CHAIN_IDS, encodeSodaxRecipient } from '../verify';
 
 export const WALLET = '0x1111111111111111111111111111111111111111';
-export const ROUTER = '0x2222222222222222222222222222222222222222';
 export const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 export const ARB_USDC = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
 export const SOL_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 export const TX_HASH = `0x${'ab'.repeat(32)}` as const;
+/** SODAX asset manager on Base, Arbitrum, Optimism, BNB Chain and Polygon (from @sodax/types). */
+export const ASSET_MANAGER = '0x348BE44F63A458be9C1b13D6fD8e99048F297Bc3';
+export const HUB_INTENTS = '0x6382D6ccD780758C5e8A6123c33ee8F4472F96ef';
+export const ATTACKER = '0x000000000000000000000000000000000000dEaD';
+const HUB_WALLET = '0x7633847Cd63307f53aFB3417e42B600A316896bd';
+const HUB_TOKEN = '0x72E852545B024ddCbc5b70C1bCBDAA025164259C';
+
+// Calldata fixtures are encoded with the ABIs of the SODAX SDK, independently of the plugin's decoder.
+const fixtureAbi = parseAbi([
+  'function transfer(address token, bytes to, uint256 amount, bytes data) payable',
+  'struct Intent { uint256 intentId; address creator; address inputToken; address outputToken; uint256 inputAmount; uint256 minOutputAmount; uint256 deadline; bool allowPartialFill; uint256 srcChain; uint256 dstChain; bytes srcAddress; bytes dstAddress; address solver; bytes data; }',
+  'function createIntent(Intent intent)',
+]);
+
+/** Fields of a create-intent transaction a test can tamper with. */
+export interface TradeTamper {
+  token?: string;
+  amount?: bigint;
+  intentAmount?: bigint;
+  minOutputAmount?: bigint;
+  dstAddressBytes?: string;
+  dstChain?: bigint;
+  hubSpender?: string;
+}
+
+/** Encodes the create-intent calldata the SODAX API builds for an intent request. */
+export function tradeCalldata(body: Record<string, unknown>, tamper: TradeTamper = {}): `0x${string}` {
+  const amount = tamper.amount ?? BigInt(String(body.inputAmount));
+  const createIntent = encodeFunctionData({
+    abi: fixtureAbi,
+    functionName: 'createIntent',
+    args: [
+      {
+        intentId: 1n,
+        creator: HUB_WALLET,
+        inputToken: HUB_TOKEN,
+        outputToken: HUB_TOKEN,
+        inputAmount: tamper.intentAmount ?? amount,
+        minOutputAmount: tamper.minOutputAmount ?? BigInt(String(body.minOutputAmount)),
+        deadline: BigInt(String(body.deadline)),
+        allowPartialFill: false,
+        srcChain: SODAX_INTENT_CHAIN_IDS[String(body.srcChainKey)],
+        dstChain: tamper.dstChain ?? SODAX_INTENT_CHAIN_IDS[String(body.dstChainKey)],
+        srcAddress: String(body.srcAddress).toLowerCase() as `0x${string}`,
+        dstAddress: (tamper.dstAddressBytes ??
+          encodeSodaxRecipient(String(body.dstChainKey), String(body.dstAddress))) as `0x${string}`,
+        solver: '0x0000000000000000000000000000000000000000',
+        data: '0x',
+      },
+    ],
+  });
+  const approve = encodeFunctionData({
+    abi: erc20Abi,
+    functionName: 'approve',
+    args: [(tamper.hubSpender ?? HUB_INTENTS) as `0x${string}`, amount],
+  });
+  const calls = encodeAbiParameters(parseAbiParameters('(address,uint256,bytes)[]'), [
+    [
+      [HUB_TOKEN, 0n, approve],
+      [HUB_INTENTS, 0n, createIntent],
+    ],
+  ]);
+  return encodeFunctionData({
+    abi: fixtureAbi,
+    functionName: 'transfer',
+    args: [(tamper.token ?? String(body.inputToken)) as `0x${string}`, HUB_WALLET, amount, calls],
+  });
+}
+
+/** A `POST /intents` reply for the request, with optional tampering of the transaction. */
+export function intentsReply(
+  body: Record<string, unknown>,
+  tamper: TradeTamper = {},
+  tx: Record<string, string> = {},
+  intent: Record<string, unknown> = {}
+) {
+  const native = body.inputToken === '0x0000000000000000000000000000000000000000';
+  return {
+    body: {
+      tx: {
+        from: WALLET,
+        to: ASSET_MANAGER,
+        value: native ? String(body.inputAmount) : '0',
+        data: tradeCalldata(body, tamper),
+        ...tx,
+      },
+      intent: { ...body, intentId: '1', creator: WALLET, ...intent },
+      relayData: { payload: '0xpayload' },
+    },
+  };
+}
 
 export const TOKENS: Record<string, SodaxToken[]> = {
   '0x2105.base': [
@@ -27,7 +119,7 @@ export interface Call {
   headers: Record<string, string>;
 }
 
-type Route = (call: Call) => { status?: number; body: unknown } | undefined;
+type Route = (call: Call) => { status?: number; body: unknown; headers?: Record<string, string> } | undefined;
 
 /** Stubs global fetch with a router over the SODAX API paths and records every call. */
 export function mockSodaxApi(overrides: Route = () => undefined) {
@@ -42,13 +134,13 @@ export function mockSodaxApi(overrides: Route = () => undefined) {
     };
     calls.push(call);
     const reply = overrides(call) ?? defaultRoute(call);
-    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200 });
+    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200, headers: reply.headers });
   });
   vi.stubGlobal('fetch', fetchMock);
   return { calls, fetchMock };
 }
 
-function defaultRoute(call: Call): { status?: number; body: unknown } {
+function defaultRoute(call: Call): { status?: number; body: unknown; headers?: Record<string, string> } {
   const route = call.path.split('?')[0];
   if (route === '/tokens') return { body: TOKENS };
   if (route.startsWith('/tokens/')) {
@@ -56,16 +148,7 @@ function defaultRoute(call: Call): { status?: number; body: unknown } {
   }
   if (route === '/quote') return { body: { quotedAmount: '9993557' } };
   if (route === '/deadline') return { body: { deadline: '1764500000' } };
-  if (route === '/intents') {
-    const native = call.body?.inputToken === '0x0000000000000000000000000000000000000000';
-    return {
-      body: {
-        tx: { from: WALLET, to: ROUTER, value: native ? String(call.body?.inputAmount) : '0', data: '0xdeadbeef' },
-        intent: { ...call.body, intentId: '1', creator: WALLET },
-        relayData: { payload: '0xpayload' },
-      },
-    };
-  }
+  if (route === '/intents') return intentsReply(call.body ?? {});
   if (route === '/allowance/check') return { body: { valid: true } };
   if (route === '/submit-tx') return { body: { success: true } };
   if (route === '/submit-tx/status') return { body: { success: true, data: { status: 'solved' } } };

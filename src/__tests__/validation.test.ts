@@ -11,7 +11,9 @@ import {
   assertRecipient,
   resolveChainKey,
 } from '../validation';
-import { BASE_USDC, ROUTER, TOKENS, WALLET } from './helpers';
+import { BASE_USDC, TOKENS, WALLET } from './helpers';
+
+const ROUTER = '0x2222222222222222222222222222222222222222';
 
 const approve = (spender: string, amount: bigint) =>
   encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender as `0x${string}`, amount] });
@@ -125,19 +127,44 @@ describe('assertRecipient', () => {
 });
 
 describe('assertInMessage', () => {
-  it('accepts amounts and recipients written in the message', () => {
-    expect(() => assertInMessage('Trade 1,000 USDC to 9WzD', '1000', '9WzD')).not.toThrow();
-    expect(() => assertInMessage('swap 0.5 ETH.', '0.5', undefined)).not.toThrow();
+  it('accepts values written in the message', () => {
     expect(() =>
-      assertInMessage(`send 1 ETH to ${WALLET.toUpperCase().replace('0X', '0x')}`, '1', WALLET)
+      assertInMessage('Trade 1,000 USDC to 9WzD', { amount: '1000', destinationAddress: '9WzD' })
+    ).not.toThrow();
+    expect(() => assertInMessage('swap 0.5 ETH.', { amount: '0.5', inputToken: 'ETH' })).not.toThrow();
+    expect(() => assertInMessage('swap $10 of usdc', { amount: '10', inputToken: 'USDC' })).not.toThrow();
+    expect(() =>
+      assertInMessage(`send 1 ETH to ${WALLET.toUpperCase().replace('0X', '0x')}`, {
+        amount: '1',
+        destinationAddress: WALLET,
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertInMessage('Trade 5 USDC on Base for SOL on Solana', {
+        amount: '5',
+        inputToken: 'USDC',
+        outputToken: 'SOL',
+        sourceChain: '0x2105.base',
+        destinationChain: 'solana',
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertInMessage('move 5 USDC from arb to bnb chain', { sourceChain: 'Arbitrum', destinationChain: 'bsc' })
     ).not.toThrow();
   });
 
-  it('rejects amounts and recipients that are not in the message', () => {
-    expect(() => assertInMessage('swap 10 USDC', '100', undefined)).toThrow(/amount/);
-    expect(() => assertInMessage('swap 10.5 USDC', '10', undefined)).toThrow(/amount/);
-    expect(() => assertInMessage('swap 10 USDC', '10', 'abc')).toThrow(/recipient/);
-    expect(() => assertInMessage('swap 10 USDC to 9WzDXwBb', '10', '9WzD')).toThrow(/recipient/);
-    expect(() => assertInMessage('swap 10 USDC', '1.0)|(10', undefined)).toThrow(/amount/);
+  it('rejects values that are not in the message', () => {
+    expect(() => assertInMessage('swap 10 USDC', { amount: '100' })).toThrow(/amount/);
+    expect(() => assertInMessage('swap 10.5 USDC', { amount: '10' })).toThrow(/amount/);
+    expect(() => assertInMessage('swap 1 USDC to 0x10abc', { amount: '10' })).toThrow(/amount/);
+    expect(() => assertInMessage('swap 10 USDC', { amount: '10', destinationAddress: 'abc' })).toThrow(/recipient/);
+    expect(() => assertInMessage('swap 10 USDC to 9WzDXwBb', { amount: '10', destinationAddress: '9WzD' })).toThrow(
+      /recipient/
+    );
+    expect(() => assertInMessage('swap 10 USDC', { amount: '1.0)|(10' })).toThrow(/amount/);
+    expect(() => assertInMessage('swap 10 USDC', { inputToken: 'USDT' })).toThrow(/token to sell/);
+    expect(() => assertInMessage('swap 10 USDCX', { inputToken: 'USDC' })).toThrow(/token to sell/);
+    expect(() => assertInMessage('swap 10 USDC for ETH', { outputToken: 'SOL' })).toThrow(/token to receive/);
+    expect(() => assertInMessage('swap 10 USDC on Base', { destinationChain: 'solana' })).toThrow(/network/);
   });
 });

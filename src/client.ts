@@ -23,7 +23,23 @@ export class SodaxApiError extends Error {
 
 const SUBMIT_ATTEMPTS = 7;
 const MAX_RETRY_DELAY_MS = 30_000;
-const NOT_ACCEPTED = 0;
+
+/** `POST /submit-tx` answered 200 but did not accept the trade. Not retried. */
+export class SodaxSubmitRejectedError extends Error {}
+
+/** Parses a `Retry-After` header (seconds or an HTTP date) into milliseconds. */
+export function parseRetryAfter(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
+
+/** Whether a failed `POST /submit-tx` may be retried: rate limits, server errors and network errors. */
+function isRetryable(error: unknown): boolean {
+  if (error instanceof SodaxApiError) return error.status === 429 || error.status >= 500;
+  return !(error instanceof SodaxSubmitRejectedError);
+}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -32,7 +48,10 @@ export interface SodaxClientOptions {
   baseUrl?: string;
   /** Optional SODAX partner API key, sent as the `x-api-key` header. */
   apiKey?: string;
-  /** First delay before retrying `POST /submit-tx`, doubled on each attempt (about a minute in total). */
+  /**
+   * First delay before retrying `POST /submit-tx` on 429, 5xx or a network error, doubled on each attempt
+   * (about a minute in total). A `Retry-After` header takes precedence.
+   */
   retryDelayMs?: number;
 }
 
@@ -74,11 +93,10 @@ export class SodaxClient {
         json && typeof json === 'object' && 'message' in json
           ? String((json as { message: unknown }).message)
           : text.slice(0, 200);
-      const retryAfter = Number(response.headers.get('retry-after'));
       throw new SodaxApiError(
         `SODAX API ${route} returned ${response.status}: ${message}`,
         response.status,
-        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : undefined
+        parseRetryAfter(response.headers.get('retry-after'))
       );
     }
     if (json === undefined) {
@@ -134,13 +152,15 @@ export class SodaxClient {
   }): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
-        const response = await this.request<{ success?: boolean }>('/submit-tx', body);
-        if (response.success === false)
-          throw new SodaxApiError('SODAX API /submit-tx did not accept the trade', NOT_ACCEPTED);
+        const response = await this.request<{ success?: boolean; message?: string }>('/submit-tx', body);
+        if (response.success === false) {
+          throw new SodaxSubmitRejectedError(
+            `SODAX API /submit-tx did not accept the trade: ${response.message ?? 'no reason given'}`
+          );
+        }
         return;
       } catch (error) {
-        const status = error instanceof SodaxApiError ? error.status : NOT_ACCEPTED;
-        if ((status !== NOT_ACCEPTED && status !== 429 && status < 500) || attempt >= SUBMIT_ATTEMPTS) throw error;
+        if (!isRetryable(error) || attempt >= SUBMIT_ATTEMPTS) throw error;
         const retryAfterMs = error instanceof SodaxApiError ? error.retryAfterMs : undefined;
         await sleep(Math.min(retryAfterMs ?? this.#retryDelayMs * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS));
       }

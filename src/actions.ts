@@ -80,7 +80,7 @@ function sodaxAction(definition: SodaxActionDefinition): Action {
       try {
         if (definition.requiresWallet && !canTrade(runtime, message)) {
           throw new Error(
-            'Trading needs SODAX_EVM_PRIVATE_KEY (or EVM_PRIVATE_KEY) set to a 0x-prefixed private key, and the sender must be listed in SODAX_TRADE_ALLOWED_ENTITIES when it is set'
+            'Trading needs SODAX_EVM_PRIVATE_KEY (or EVM_PRIVATE_KEY) set to a 0x-prefixed private key, and the sender listed in SODAX_TRADE_ALLOWED_ENTITIES (or SODAX_TRADE_ALLOW_ANYONE=true)'
           );
         }
         const params = await extractParams(runtime, message, definition.template);
@@ -166,7 +166,7 @@ export const tradeAction = sodaxAction({
   ],
   run: async (runtime, params, message) => {
     const base = tradeParams(runtime, params);
-    assertInMessage(message.content.text ?? '', params.amount, params.destinationAddress);
+    assertInMessage(message.content.text ?? '', params);
     return trade(getSodaxClient(runtime), createSodaxWallet(runtime, base.sourceChainKey), {
       ...base,
       destinationAddress: params.destinationAddress,
@@ -179,7 +179,7 @@ export const tradeStatusAction = sodaxAction({
   name: 'SODAX_TRADE_STATUS',
   similes: ['SODAX_STATUS', 'CHECK_SODAX_TRADE'],
   description:
-    'Check whether a SODAX trade is still in progress, solved (filled on the destination network) or failed, from its source transaction hash. Read-only.',
+    'Check whether a SODAX trade is still in progress, solved or failed, from its source transaction hash. Solved: a solver filled the intent; funds on the destination network can take a few minutes to arrive. Read-only.',
   template: statusTemplate,
   examples: [
     [

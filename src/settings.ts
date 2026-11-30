@@ -43,17 +43,21 @@ export function getMaxChatSlippageBps(runtime: IAgentRuntime): number {
 }
 
 /**
- * Whether the sender of the message may trade: a valid private key is configured and, when
- * `SODAX_TRADE_ALLOWED_ENTITIES` lists entity IDs, the sender is one of them.
+ * Whether the sender of the message may trade. Trading is denied by default: a valid private key
+ * must be configured, and either `SODAX_TRADE_ALLOWED_ENTITIES` lists the sender's entity ID or
+ * `SODAX_TRADE_ALLOW_ANYONE` is `true`.
  */
 export function canTrade(runtime: IAgentRuntime, message: Memory): boolean {
   if (getPrivateKey(runtime) === undefined) return false;
   const allowed = setting(runtime, 'SODAX_TRADE_ALLOWED_ENTITIES');
-  if (!allowed) return true;
-  return allowed
-    .split(',')
-    .map((id) => id.trim())
-    .includes(String(message.entityId));
+  if (allowed) {
+    return allowed
+      .split(',')
+      .map((id) => id.trim())
+      .filter((id) => id !== '')
+      .includes(String(message.entityId));
+  }
+  return setting(runtime, 'SODAX_TRADE_ALLOW_ANYONE')?.toLowerCase() === 'true';
 }
 
 /**

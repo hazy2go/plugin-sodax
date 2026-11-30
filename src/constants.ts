@@ -39,8 +39,14 @@ export const SODAX_SOURCE_CHAINS: Record<string, Chain> = {
   '0xa86a.avax': avalanche,
 };
 
-/** SODAX chain keys of EVM networks. Recipients on these default to the agent wallet. */
+/** SODAX chain keys of EVM networks, whose recipients are EVM addresses. */
 export const SODAX_EVM_CHAIN_KEYS = new Set<string>([...Object.keys(SODAX_SOURCE_CHAINS), 'hedera']);
+
+/**
+ * Networks where the recipient defaults to the agent wallet. Hedera is left out: receiving there
+ * can need an associated Hedera account, so the user must give the recipient.
+ */
+export const SODAX_DEFAULT_RECIPIENT_CHAIN_KEYS = new Set<string>(Object.keys(SODAX_SOURCE_CHAINS));
 
 /** Everyday network names mapped to SODAX chain keys. Exact chain keys are accepted as well. */
 export const SODAX_CHAIN_ALIASES: Record<string, string> = {

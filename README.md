@@ -11,7 +11,7 @@ The plugin calls the public SODAX Swaps HTTP API with `fetch` and signs with [vi
 | `SODAX_GET_TOKENS` | Lists the tokens SODAX can trade on a network (symbol, address, decimals), or every supported network | No |
 | `SODAX_GET_QUOTE` | Quotes a trade, e.g. "10 USDC on Base to USDC on Solana". Sends nothing | No |
 | `SODAX_TRADE` | Executes a trade from the agent wallet. Sends an ERC20 approval first when the allowance is too low | Yes |
-| `SODAX_TRADE_STATUS` | Reports whether a trade is in progress, `solved` or `failed`, from its source transaction hash | No |
+| `SODAX_TRADE_STATUS` | Reports whether a trade is in progress, `solved` or `failed`, from its source transaction hash. `solved` means a solver filled the intent; funds on the destination network can take a few minutes to arrive | No |
 
 The `SODAX_WALLET` provider tells the agent which wallet trades are sent from and the default source network.
 
@@ -24,23 +24,26 @@ Each action reads the request from the conversation with the agent's small text 
 3. Build the intent and its transaction with `POST /intents`.
 4. For ERC20 inputs, check the allowance with `POST /allowance/check` and, if it is too low, send the approval from `POST /approve`.
 5. Send the create-intent transaction from the agent wallet and wait for its receipt.
-6. Hand the transaction to SODAX with `POST /submit-tx`, retrying on 429 and 5xx for about a minute (honoring `Retry-After`, at most 30 seconds per wait). A permissioned solver within the SODAX system fills the intent on the destination network.
+6. Hand the transaction to SODAX with `POST /submit-tx`, retrying on 429, 5xx and network errors for about a minute (honoring `Retry-After`, at most 30 seconds per wait). Other errors, and a `200` answer with `success: false`, are not retried. A permissioned solver within the SODAX system fills the intent on the destination network.
 7. `SODAX_TRADE_STATUS` reads `GET /submit-tx/status`.
 
 The plugin checks what the API returns before it signs anything:
 
-- The intent keeps the requested input amount, minimum output, no partial fills, the intent left open to a permissioned solver within the SODAX system, empty `data`, and the wallet as sender; for EVM destinations, also the requested recipient.
-- Any `from` address on a transaction is the agent wallet (viem always signs with the agent account).
-- The trade transaction carries native value only for a native input, and then exactly the input amount.
-- An approval is a plain ERC20 `approve` of exactly the input amount, from the input token to the contract that receives the trade transaction.
+- **Contract allowlist.** The trade transaction must call the SODAX contract of the source network: the asset manager from the official `@sodax/types` config (e.g. `0x348B…7Bc3` on Base, Arbitrum, Optimism, BNB Chain and Polygon), or the hub intents contract `0x6382…96ef` on Sonic. Any other `to` is refused.
+- **Approvals.** An approval is a plain ERC20 `approve` of exactly the input amount, on the input token, with that same allowlisted contract as spender and no native value.
+- **Calldata.** The trade transaction is decoded with the SODAX contract ABIs (`transfer(address,bytes,uint256,bytes)`, selector `0xc6b4180b`, with the nested hub `createIntent` call; `createIntent` directly on Sonic). It must move exactly the requested input token and amount, and the intent must carry the requested input amount, minimum output, deadline, source and destination network, the wallet as sender, the requested recipient, no partial fills, no solver restriction and empty `data`. Recipients are encoded the way the SODAX SDK does for EVM networks, Hedera, Solana, Sui, Stellar (`G…` accounts), Stacks (standard principals), ICON, NEAR, Injective and Bitcoin; trades to other networks are refused because the recipient cannot be checked. Not checked: the hub representation of the output token, which would need SODAX's hub asset map.
+- **Sender and value.** Any `from` address on a transaction is the agent wallet (viem always signs with the agent account). The trade transaction carries native value only for a native input, and then exactly the input amount.
+- **Intent echo.** The intent object the API returns for relaying matches the request too.
 
-Recipient addresses are checked against the destination network's address format. The amount and any recipient address must appear in the trading user's own message, so values from other participants' messages are never used. If the hand-off to SODAX fails after the trade transaction was sent, the error includes the transaction hash and the full `POST /submit-tx` body so it can be resubmitted.
+Recipient addresses are checked against the destination network's address format. In chat, the values the model extracts must appear in the latest message of the user asking to trade: the amount as a whole number (not part of a longer number or an address), the recipient address exactly, the input and output tokens as whole words, and any source or destination network by name or chain key. This keeps values from other participants' messages out of a trade; it does not stop a user from writing a value they copied from someone else.
+
+If the receipt wait or the hand-off to SODAX fails after the trade transaction was broadcast, `SODAX_TRADE` does not throw: it returns `status: sent_not_relayed` with the transaction hash, the full `POST /submit-tx` body, and an explicit "Do NOT call SODAX_TRADE again".
 
 ## Networks
 
 A trade can start on Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain, Avalanche, Sonic, HyperEVM, LightLink, Redbelly, Kaia or Robinhood Chain. It can settle on any network SODAX supports, including Solana, Sui, Stellar, NEAR, Injective, ICON, Stacks, Bitcoin and Hedera. Ask the agent "Which networks does SODAX support?" for the live list. SODAX runs on mainnet only.
 
-For a destination on a non-EVM network, include the recipient address in the request ("…send it to 9WzD…"). For EVM destinations the recipient defaults to the agent wallet.
+For a destination on a non-EVM network or Hedera, include the recipient address in the request ("…send it to 9WzD…"); receiving on Hedera can need an associated Hedera account, so the agent wallet is not assumed. For the other EVM destinations the recipient defaults to the agent wallet.
 
 ## Installation
 
@@ -58,6 +61,7 @@ Add the plugin to your character:
     "secrets": {
       "SODAX_EVM_PRIVATE_KEY": "0x..."
     },
+    "SODAX_TRADE_ALLOWED_ENTITIES": "<your entity id>",
     "SODAX_SOURCE_CHAIN": "base"
   }
 }
@@ -76,14 +80,15 @@ export const projectAgent = { character, plugins: [sodaxPlugin] };
 | Setting | Default | Description |
 |---|---|---|
 | `SODAX_EVM_PRIVATE_KEY` | `EVM_PRIVATE_KEY` | 0x-prefixed private key of the wallet that sends trades. Without it the plugin is read-only |
-| `SODAX_TRADE_ALLOWED_ENTITIES` | none | Comma-separated entity IDs allowed to trigger trades. When unset, anyone who can message the agent can ask it to trade |
+| `SODAX_TRADE_ALLOWED_ENTITIES` | none | Comma-separated entity IDs allowed to trigger trades. Trades are refused for everyone unless this lists the sender or `SODAX_TRADE_ALLOW_ANYONE` is `true` |
+| `SODAX_TRADE_ALLOW_ANYONE` | `false` | Set to `true` to let anyone who can message the agent trigger trades when `SODAX_TRADE_ALLOWED_ENTITIES` is unset. Only for single-user setups |
 | `SODAX_SOURCE_CHAIN` | `0x2105.base` | Network trades start from when the user names none |
 | `SODAX_SLIPPAGE_BPS` | `100` | Default maximum slippage in basis points (100 = 1%, at most 5000). A chat message may ask for up to 5%, or up to this value if it is higher |
 | `SODAX_RPC_URL_<CHAIN>` | public RPC | RPC URL of a source network, named by the last part of its chain key: `SODAX_RPC_URL_BASE`, `SODAX_RPC_URL_ARBITRUM`, `SODAX_RPC_URL_ETHEREUM`, `SODAX_RPC_URL_AVAX` |
 | `SODAX_API_KEY` | none | SODAX partner API key from the [partner portal](https://portal.sodax.com), sent as `x-api-key`. The public API accepts requests without one today |
 | `SODAX_API_URL` | `https://api.sodax.com/v1/swaps` | Base URL of the SODAX Swaps API |
 
-Use a wallet made for the agent and fund it only with what the agent may trade. The wallet pays gas on the source network. `SODAX_TRADE` is only offered when a key is set. Its description tells the model to quote first and to trade only when the user explicitly asks. In a shared room, set `SODAX_TRADE_ALLOWED_ENTITIES` so only you can trigger trades. Entity IDs are the ElizaOS UUIDs of message senders (`message.entityId`), not Discord or Telegram user IDs; read yours from the agent's logs or the entity list in the ElizaOS web UI.
+Use a wallet made for the agent and fund it only with what the agent may trade. The wallet pays gas on the source network. `SODAX_TRADE` is only offered when a key is set and the sender may trade; trading is denied by default. Its description tells the model to quote first and to trade only when the user explicitly asks. Set `SODAX_TRADE_ALLOWED_ENTITIES` to your own entity ID so only you can trigger trades. Entity IDs are the ElizaOS UUIDs of message senders (`message.entityId`), not Discord or Telegram user IDs; read yours from the agent's logs or the entity list in the ElizaOS web UI.
 
 ## Development
 
@@ -96,7 +101,7 @@ npm run lint       # prettier --check and tsc --noEmit
 
 `dist/` is committed so the plugin installs straight from GitHub with bun, npm or pnpm. Run `npm run build` and commit `dist/` with every source change.
 
-The unit tests cover token and network resolution, amount, slippage and recipient parsing, the trade flow, intent and approval checks and refusals, `/submit-tx` retries and recovery after broadcast, the trade allowlist, status reporting, and each action handler with a mocked runtime.
+The unit tests cover token and network resolution, amount, slippage and recipient parsing, the trade flow, the contract allowlist and calldata checks with tampered-calldata refusals, recipient encodings against live API calldata, intent and approval checks and refusals, `/submit-tx` retries and recovery after broadcast, the trade allowlist, status reporting, and each action handler with a mocked runtime.
 
 ## License
 

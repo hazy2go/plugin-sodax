@@ -1,6 +1,11 @@
 import { formatUnits } from 'viem';
 import { SodaxApiError, type SodaxClient } from './client';
-import { DEADLINE_OFFSET_SECONDS, SODAX_ANY_SOLVER, SODAX_EVM_CHAIN_KEYS, SODAX_SOURCE_CHAINS } from './constants';
+import {
+  DEADLINE_OFFSET_SECONDS,
+  SODAX_ANY_SOLVER,
+  SODAX_DEFAULT_RECIPIENT_CHAIN_KEYS,
+  SODAX_SOURCE_CHAINS,
+} from './constants';
 import type { SodaxEvmTx, SodaxIntentRequest, SodaxToken, SodaxWallet } from './types';
 import {
   applySlippage,
@@ -13,6 +18,7 @@ import {
   parseAmount,
   txValue,
 } from './validation';
+import { assertTradeTx, encodeSodaxRecipient } from './verify';
 
 /** Text for the agent's reply plus structured data for action chaining. */
 export interface SodaxResult {
@@ -142,13 +148,16 @@ export async function trade(
 ): Promise<SodaxResult> {
   assertSourceChain(params.sourceChainKey);
   const dstAddress =
-    params.destinationAddress || (SODAX_EVM_CHAIN_KEYS.has(params.destinationChainKey) ? wallet.address : undefined);
+    params.destinationAddress ||
+    (SODAX_DEFAULT_RECIPIENT_CHAIN_KEYS.has(params.destinationChainKey) ? wallet.address : undefined);
   if (!dstAddress) {
     throw new Error(
-      `A recipient address is required when trading to ${params.destinationChainKey}, because it is not an EVM network`
+      `A recipient address is required when trading to ${params.destinationChainKey}, because the agent wallet cannot be assumed to receive there`
     );
   }
   assertRecipient(dstAddress, params.destinationChainKey);
+  // Refuses recipients whose encoding cannot be reproduced, since their calldata could not be checked.
+  encodeSodaxRecipient(params.destinationChainKey, dstAddress);
 
   const { inputToken, outputToken } = await resolveTokens(client, params);
   const inputAmount = parseAmount(params.amount, inputToken.decimals);
@@ -179,6 +188,17 @@ export async function trade(
     throw new Error('SODAX API did not return the intent and relay data');
   }
   assertIntentMatches(created.intent, intentRequest);
+  // Decode the calldata: the allowlisted contract, input token, amounts, deadline, networks and recipient.
+  const tradeContract = assertTradeTx(created.tx, {
+    srcChainKey: params.sourceChainKey,
+    dstChainKey: params.destinationChainKey,
+    inputToken: inputToken.address,
+    inputAmount,
+    minOutputAmount,
+    deadline: BigInt(intentRequest.deadline),
+    srcAddress: wallet.address,
+    dstAddress,
+  });
   const expectedValue = isNativeToken(inputToken) ? inputAmount : 0n;
   if (txValue(created.tx) !== expectedValue) {
     throw new Error(
@@ -195,7 +215,7 @@ export async function trade(
     for (const [label, tx, amount] of steps) {
       if (!tx) continue;
       assertTxFromWallet(tx, wallet.address, label);
-      assertApprovalTx(tx, inputToken.address, created.tx.to, amount);
+      assertApprovalTx(tx, inputToken.address, tradeContract, amount);
       const { hash, success } = await sendAndWait(wallet, tx);
       if (!success) throw new Error(`The ${label} transaction ${hash} failed`);
     }
@@ -218,11 +238,23 @@ export async function trade(
     reverted = !(await wallet.waitForReceipt(txHash)).success;
     if (!reverted) await client.submitTx(submission);
   } catch (error) {
+    // The trade transaction was broadcast: never lose its hash or let the agent trade again.
     const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `The trade transaction ${txHash} was sent on ${params.sourceChainKey}, but handing it to SODAX failed: ${reason}. ` +
-        `Resubmit it to POST /submit-tx with this body: ${JSON.stringify(submission)}`
-    );
+    return {
+      text: [
+        `The SODAX trade transaction ${txHash} was sent on ${params.sourceChainKey}, but it was not handed to SODAX for relaying: ${reason}`,
+        `Do NOT call SODAX_TRADE again for this trade. Ask for the status of ${txHash} on ${params.sourceChainKey}; if SODAX does not know it, resubmit it to POST /submit-tx with the body in the action data, or cancel the intent through SODAX to recover the funds.`,
+      ].join('\n'),
+      values: { sodaxTxHash: txHash, sodaxSourceChain: params.sourceChainKey, sodaxTradeStatus: 'sent_not_relayed' },
+      data: {
+        status: 'sent_not_relayed',
+        txHash,
+        sourceChainKey: params.sourceChainKey,
+        destinationChainKey: params.destinationChainKey,
+        error: reason,
+        submission,
+      },
+    };
   }
   if (reverted) throw new Error(`The trade transaction ${txHash} reverted`);
 
@@ -236,8 +268,9 @@ export async function trade(
       `- Recipient: ${dstAddress}`,
       `Settlement is asynchronous; ask for the status of ${txHash} to follow it.`,
     ].join('\n'),
-    values: { sodaxTxHash: txHash, sodaxSourceChain: params.sourceChainKey },
+    values: { sodaxTxHash: txHash, sodaxSourceChain: params.sourceChainKey, sodaxTradeStatus: 'submitted' },
     data: {
+      status: 'submitted',
       txHash,
       sourceChainKey: params.sourceChainKey,
       destinationChainKey: params.destinationChainKey,
@@ -269,7 +302,7 @@ export async function tradeStatus(client: SodaxClient, txHash: string, sourceCha
   const status = data.status ?? 'unknown';
   const lines = [`SODAX trade ${txHash} on ${sourceChainKey}: ${status}`];
   if (status === 'solved') {
-    lines.push('The trade was filled on the destination network.');
+    lines.push('A solver filled the intent; funds on the destination network can take a few minutes to arrive.');
   } else if (status === 'failed') {
     lines.push(`The trade failed: ${data.userMessage ?? data.failureReason ?? 'no reason given'}`);
     if (data.intentCancelled !== true) {

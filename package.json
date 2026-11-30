@@ -75,8 +75,15 @@
       },
       "SODAX_TRADE_ALLOWED_ENTITIES": {
         "type": "string",
-        "description": "Comma-separated entity IDs allowed to trigger trades. When unset, anyone who can message the agent can ask it to trade.",
+        "description": "Comma-separated entity IDs allowed to trigger trades. Trades are refused for everyone unless this lists the sender or SODAX_TRADE_ALLOW_ANYONE is true.",
         "required": false,
+        "sensitive": false
+      },
+      "SODAX_TRADE_ALLOW_ANYONE": {
+        "type": "string",
+        "description": "Set to true to let anyone who can message the agent trigger trades when SODAX_TRADE_ALLOWED_ENTITIES is unset. Only for single-user setups.",
+        "required": false,
+        "default": "false",
         "sensitive": false
       },
       "SODAX_SOURCE_CHAIN": {

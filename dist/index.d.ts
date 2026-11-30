@@ -106,7 +106,10 @@ interface SodaxClientOptions {
     baseUrl?: string;
     /** Optional SODAX partner API key, sent as the `x-api-key` header. */
     apiKey?: string;
-    /** First delay before retrying `POST /submit-tx`, doubled on each attempt (about a minute in total). */
+    /**
+     * First delay before retrying `POST /submit-tx` on 429, 5xx or a network error, doubled on each attempt
+     * (about a minute in total). A `Retry-After` header takes precedence.
+     */
     retryDelayMs?: number;
 }
 /** Minimal client for the public SODAX Swaps HTTP API, built on `fetch`. */

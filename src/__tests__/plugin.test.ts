@@ -37,11 +37,41 @@ describe('sodaxPlugin', () => {
     expect(await tradeStatusAction.validate(runtime(), message)).toBe(true);
     expect(await tradeAction.validate(runtime(), message)).toBe(false);
     expect(await tradeAction.validate(runtime({ SODAX_EVM_PRIVATE_KEY: 'not-a-key' }), message)).toBe(false);
-    expect(await tradeAction.validate(runtime({ EVM_PRIVATE_KEY: PRIVATE_KEY }), message)).toBe(true);
+    expect(await tradeAction.validate(runtime({ EVM_PRIVATE_KEY: PRIVATE_KEY }), message)).toBe(false);
+    expect(
+      await tradeAction.validate(runtime({ EVM_PRIVATE_KEY: PRIVATE_KEY, SODAX_TRADE_ALLOW_ANYONE: 'true' }), message)
+    ).toBe(true);
+  });
+
+  it('denies trading by default when no allowlist is set', async () => {
+    const { calls } = mockSodaxApi();
+    const result = await tradeAction.handler(
+      runtime(
+        { SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY },
+        '<response><inputToken>USDC</inputToken><outputToken>USDC</outputToken><amount>1</amount></response>'
+      ),
+      { content: { text: 'trade 1 USDC' } } as Memory
+    );
+    expect(result).toMatchObject({ success: false });
+    expect((result as { text: string }).text).toContain('SODAX_TRADE_ALLOW_ANYONE');
+    expect(calls).toHaveLength(0);
+    for (const value of ['false', 'yes', '1', '']) {
+      expect(
+        await tradeAction.validate(
+          runtime({ SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY, SODAX_TRADE_ALLOW_ANYONE: value }),
+          message
+        )
+      ).toBe(false);
+    }
   });
 
   it('limits trading to SODAX_TRADE_ALLOWED_ENTITIES when set', async () => {
-    const settings = { SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY, SODAX_TRADE_ALLOWED_ENTITIES: `${OWNER}, ${OTHER}` };
+    // SODAX_TRADE_ALLOW_ANYONE does not widen an explicit allowlist.
+    const settings = {
+      SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY,
+      SODAX_TRADE_ALLOWED_ENTITIES: `${OWNER}, ${OTHER}`,
+      SODAX_TRADE_ALLOW_ANYONE: 'true',
+    };
     expect(await tradeAction.validate(runtime(settings), { ...message, entityId: OWNER } as Memory)).toBe(true);
     expect(await tradeAction.validate(runtime(settings), { ...message, entityId: STRANGER } as Memory)).toBe(false);
     const { calls } = mockSodaxApi();
@@ -116,7 +146,7 @@ describe('SODAX_TRADE', () => {
     const { calls } = mockSodaxApi();
     const result = await tradeAction.handler(
       runtime(
-        { SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY },
+        { SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY, SODAX_TRADE_ALLOW_ANYONE: 'true' },
         '<response><inputToken>USDC</inputToken><outputToken>USDC</outputToken><amount>1</amount><slippageBps>2000</slippageBps></response>'
       ),
       { content: { text: 'trade 1 USDC with 20% slippage' } } as Memory
@@ -129,7 +159,7 @@ describe('SODAX_TRADE', () => {
     const { calls } = mockSodaxApi();
     const xml = (amount: string, to: string) =>
       `<response><inputToken>USDC</inputToken><sourceChain>Base</sourceChain><outputToken>USDC</outputToken><destinationChain>Solana</destinationChain><amount>${amount}</amount><destinationAddress>${to}</destinationAddress></response>`;
-    const rt = (out: string) => runtime({ SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY }, out);
+    const rt = (out: string) => runtime({ SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY, SODAX_TRADE_ALLOW_ANYONE: 'true' }, out);
     const own = { content: { text: 'trade 10 USDC on Base to Solana' } } as Memory;
     const wrongRecipient = await tradeAction.handler(
       rt(xml('10', '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM')),
@@ -168,7 +198,14 @@ describe('SODAX_WALLET provider', () => {
       message,
       {} as State
     );
-    expect(result.data).toMatchObject({ canTrade: true, sourceChain: '0xa4b1.arbitrum' });
+    expect(result.data).toMatchObject({ canTrade: false, sourceChain: '0xa4b1.arbitrum' });
     expect(result.text).toMatch(/0x[a-fA-F0-9]{40}/);
+    expect(result.text).toContain('may not trade');
+    const allowed = await sodaxWalletProvider.get(
+      runtime({ SODAX_EVM_PRIVATE_KEY: PRIVATE_KEY, SODAX_TRADE_ALLOW_ANYONE: 'true' }),
+      message,
+      {} as State
+    );
+    expect(allowed.data).toMatchObject({ canTrade: true });
   });
 });

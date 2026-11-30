@@ -117,15 +117,37 @@ export function assertIntentMatches(intent: SodaxIntent, request: SodaxIntentReq
   }
 }
 
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Whether `word` appears in `text` as a whole word, case-insensitively. */
+function hasWord(text: string, word: string): boolean {
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(word)}(?![A-Za-z0-9_])`, 'i').test(text);
+}
+
+/** Values the model extracted for a trade. */
+export interface ExtractedTrade {
+  amount?: string;
+  destinationAddress?: string;
+  inputToken?: string;
+  outputToken?: string;
+  sourceChain?: string;
+  destinationChain?: string;
+}
+
 /**
- * Checks that values the model extracted for a trade were written in the user's own message,
- * so a recipient or amount from another participant's message is never used.
+ * Checks that the values the model extracted for a trade were written in the latest message of
+ * the user asking to trade, so a value from another participant's message is not used:
+ * - the amount, as a whole number (not part of a longer number or an address)
+ * - the recipient address, exactly (EVM addresses case-insensitively)
+ * - the input and output tokens, as whole words
+ * - the source and destination networks, when given, by name or chain key
  */
-export function assertInMessage(text: string, amount: string | undefined, recipient: string | undefined): void {
+export function assertInMessage(text: string, extracted: ExtractedTrade): void {
+  const { amount, destinationAddress: recipient } = extracted;
   const plain = text.replace(/(\d),(?=\d{3}\b)/g, '$1');
   if (amount) {
     const written =
-      /^\d+(\.\d+)?$/.test(amount) && plain.split(/[^\d.]+/).some((word) => word.replace(/\.$/, '') === amount);
+      /^\d+(\.\d+)?$/.test(amount) && new RegExp(`(?<![\\w.])${escapeRegExp(amount)}(?!\\d|\\.\\d)`).test(plain);
     if (!written) throw new Error(`Say the amount to trade (${amount}) in your own message`);
   }
   if (recipient) {
@@ -134,6 +156,26 @@ export function assertInMessage(text: string, amount: string | undefined, recipi
       .split(/[^0-9A-Za-z._-]+/)
       .some((word) => (evm ? word.toLowerCase() === recipient.toLowerCase() : word === recipient));
     if (!written) throw new Error('Write the recipient address in your own message to trade to it');
+  }
+  for (const [label, token] of [
+    ['token to sell', extracted.inputToken],
+    ['token to receive', extracted.outputToken],
+  ] as const) {
+    if (token && !hasWord(text, token)) throw new Error(`Name the ${label} (${token}) in your own message`);
+  }
+  for (const chain of [extracted.sourceChain, extracted.destinationChain]) {
+    if (!chain) continue;
+    const key = resolveChainKey(chain);
+    const names = [
+      chain,
+      ...Object.entries(SODAX_CHAIN_ALIASES)
+        .filter(([, k]) => k === key)
+        .map(([name]) => name),
+    ];
+    if (key) names.push(key);
+    if (!names.some((name) => hasWord(text, name))) {
+      throw new Error(`Name the network (${chain}) in your own message`);
+    }
   }
 }
 
